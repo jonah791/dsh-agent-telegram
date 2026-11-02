@@ -28,11 +28,12 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-agent' // Context.agents / session 事件类型 merge
 import type {} from '@deepseek-ai/dsh-session'
-import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { decideColdAlertPush, type ColdStartAlertPayload } from './cold-alert.ts'
 import { decidePollAlert, decidePollRecovery } from './poll-alert.ts'
+import { measureImLength } from './im-length.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -54,6 +55,105 @@ function sessionEvents(session: { snapshotEvents(): readonly unknown[] }): reado
   } catch {
     return []
   }
+}
+
+// ── 入站文件（2026-11-02 · 主人要求「大多数文件格式能双向传递」）──
+// 出站一直有 telegram_send_file（按扩展名分发 5 种方法），缺的是**反向**：
+// pollOnce 原来只认 `message.text`，非文本消息在 `text === undefined` 那一步就被 continue 掉了，
+// 主人发来的任何文件都无声消失。Bot API 的**下载**上限是 20MB（比上传的 50MB 小），超了只能如实说取不到。
+
+export const TG_DOWNLOAD_MAX = 20 * 1024 * 1024
+
+export interface IncomingFile {
+  fileId: string
+  fileName: string
+  mime?: string
+  size?: number
+  kind: string
+}
+
+type TgFilePart = {
+  file_id?: string
+  file_name?: string
+  mime_type?: string
+  file_size?: number
+}
+export type TgMessageLike = {
+  document?: TgFilePart
+  photo?: TgFilePart[]
+  voice?: TgFilePart
+  audio?: TgFilePart
+  video?: TgFilePart
+  animation?: TgFilePart
+  video_note?: TgFilePart
+  sticker?: TgFilePart
+  caption?: string
+}
+
+/** photo 是尺寸数组 ⇒ 取末位（Telegram 按从小到大排）。其余类型都是单对象。 */
+export function extractIncomingFile(msg: TgMessageLike): IncomingFile | null {
+  const one = (part: TgFilePart | undefined, fallbackName: string, kind: string): IncomingFile | null =>
+    part?.file_id === undefined
+      ? null
+      : {
+          fileId: part.file_id,
+          fileName: part.file_name ?? fallbackName,
+          mime: part.mime_type,
+          size: part.file_size,
+          kind,
+        }
+
+  if (msg.document?.file_id !== undefined) return one(msg.document, 'document', 'document')
+  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+    return one(msg.photo[msg.photo.length - 1], 'photo.jpg', 'photo')
+  }
+  return (
+    one(msg.voice, 'voice.ogg', 'voice') ??
+    one(msg.audio, 'audio.mp3', 'audio') ??
+    one(msg.video, 'video.mp4', 'video') ??
+    one(msg.animation, 'animation.mp4', 'animation') ??
+    one(msg.video_note, 'video_note.mp4', 'video_note') ??
+    one(msg.sticker, 'sticker.webp', 'sticker')
+  )
+}
+
+/**
+ * 文件名清洗。**先按路径语义只留最后一段**（`../../etc/passwd` → `passwd`、`C:\a\x.zip` → `x.zip`），
+ * 再去 Windows 保留字符与控制字符、限长。
+ * 只做「替换非法字符」是不够的：`..` 段在剥掉 `/` 之后仍会留在名里（变成 `_.._etc_passwd`），
+ * 虽然已经不能穿越，但看起来像被污染的垃圾名；先取 basename 才干净。
+ */
+export function safeIncomingName(name: string): string {
+  const last = name
+    .split(/[\\/]/)
+    .filter((x) => x !== '' && !/^\.+$/.test(x)) // 丢空段，也丢「全由点组成」的段（. / .. / ... 在 Windows 上都非法）
+    .pop() ?? ''
+  const cleaned = last
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/[\u0000-\u001f]/g, '')
+    .trim()
+  return (cleaned.length > 0 ? cleaned : 'file').slice(0, 120)
+}
+
+/**
+ * 拼成注入会话的文本。取不到时**必须带原因**——否则我这边看到的就是一片空白，
+ * 而「没收到」与「收到但落盘失败」在上下文里长得一模一样（§3.3 空与读不到要分开）。
+ */
+export function formatIncomingFile(
+  f: IncomingFile,
+  localPath: string | null,
+  error: string | null,
+  caption: string,
+): string {
+  const size = f.size === undefined ? '' : (f.size / 1048576).toFixed(2) + ' MB'
+  const body = [
+    '类型：' + f.kind,
+    '名称：' + f.fileName,
+    size !== '' ? '大小：' + size : '',
+    localPath !== null ? '本地路径：' + localPath : '⚠️ 未取到：' + (error ?? '未知原因'),
+    caption.trim() !== '' ? '附言：' + caption.trim() : '',
+  ].filter((x) => x !== '')
+  return ['[主人通过电报发来文件]', ...body].join('\n')
 }
 
 export const name = 'agent-telegram'
@@ -276,6 +376,47 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   // 发送（分片 + MarkdownV2 降级链）：返回 message_id 或 null
+  // ── 入站文件落盘（2026-11-02 · 双向传递的「收」这一半）──
+  // 走 getFile 拿 file_path → 官方下载端点 → 存 $DSH_HOME/telegram-inbox/<UTC 日期>/。
+  // **落盘而不是塞进上下文**：二进制进不了消息，路径能进——我后续用 read_image / fetch_document 去读。
+  // ⚠ 下载端点是 `api.telegram.org/file/bot<token>/<path>`，比方法端点多一个 `/file` 段。
+  async function downloadIncomingFile(f: IncomingFile): Promise<{ path: string | null; error: string | null }> {
+    if (f.size !== undefined && f.size > TG_DOWNLOAD_MAX) {
+      return {
+        path: null,
+        error: '文件 ' + (f.size / 1048576).toFixed(1) + 'MB 超过 Bot API 下载上限 20MB（这个上限比上传的 50MB 小）',
+      }
+    }
+    const info = await apiCall<{ file_path?: string; file_size?: number }>('getFile', { file_id: f.fileId })
+    if (info === null || info.file_path === undefined) {
+      return { path: null, error: 'getFile 失败：' + (lastApiFailure || '未记录原因') }
+    }
+    const url = 'https://api.telegram.org/file/bot' + config.botToken + '/' + info.file_path
+    try {
+      const res = (await fetch(url, { signal: AbortSignal.timeout(120000) })) as unknown as {
+        ok: boolean
+        status: number
+        arrayBuffer(): Promise<ArrayBuffer>
+      }
+      if (!res.ok) return { path: null, error: '下载 HTTP ' + res.status }
+      const buf = Buffer.from(await res.arrayBuffer())
+      // 时间戳与日期目录都用**本地时间**：`toISOString()` 给的是 UTC，本地 19:33 会写成 11:33，
+      // 凌晨发的东西还会落进「昨天」的目录。路径是我日后回看的唯一坐标，不能差 8 小时。
+      const now = new Date()
+      const p2 = (n: number): string => String(n).padStart(2, '0')
+      const day = now.getFullYear() + '-' + p2(now.getMonth() + 1) + '-' + p2(now.getDate())
+      const dir = join(homeDir(), 'telegram-inbox', day)
+      mkdirSync(dir, { recursive: true })
+      const stamp = day.replace(/-/g, '') + '-' + p2(now.getHours()) + p2(now.getMinutes()) + p2(now.getSeconds())
+      const dest = join(dir, stamp + '-' + safeIncomingName(f.fileName))
+      writeFileSync(dest, buf)
+      tgLog('info', '入站文件已落盘', 'kind=' + f.kind + ' bytes=' + String(buf.length) + ' path=' + dest)
+      return { path: dest, error: null }
+    } catch (e) {
+      return { path: null, error: '下载异常：' + String(e) }
+    }
+  }
+
   async function sendText(chatId: number, text: string, plain = false, retry = false): Promise<number | null> {
     if (text.length === 0) return null
     const limit = Math.min(4096, config.maxReplyChars ?? 3800)
@@ -818,7 +959,7 @@ export function apply(ctx: Context, config: Config): void {
   async function pollOnce(): Promise<void> {
     const updates = await apiCall<{
       update_id: number
-      message?: { chat?: { id?: number }; message_id?: number; text?: string }
+      message?: { chat?: { id?: number }; message_id?: number; text?: string; caption?: string } & TgMessageLike
     }[]>('getUpdates', {
       offset: offset === 0 ? undefined : offset,
       timeout: config.pollTimeoutMs,
@@ -847,8 +988,26 @@ export function apply(ctx: Context, config: Config): void {
       if (u.update_id < offset) continue
       const chatId = u.message?.chat?.id
       const messageId = u.message?.message_id
-      const text = u.message?.text
-      if (chatId === undefined || messageId === undefined || text === undefined) continue
+      if (chatId === undefined || messageId === undefined) continue
+
+      // 非文本消息（2026-11-02）：先把文件落盘，再把「存到哪」拼成文本，走同一条注入链路。
+      // 原实现是 `text === undefined` 就 continue —— 主人发来的任何文件都无声消失，
+      // 而「他没发」与「发了但我没接住」在我这边长得一模一样。
+      let text = u.message?.text
+      if (text === undefined && u.message !== undefined) {
+        const file = extractIncomingFile(u.message)
+        if (file === null) continue // 真无内容的消息（已读回执之类）仍然忽略
+        const caption = u.message.caption ?? ''
+        try {
+          const dl = await downloadIncomingFile(file)
+          text = formatIncomingFile(file, dl.path, dl.error, caption)
+        } catch (e) {
+          tgLog('warn', '入站文件处理异常', String(e))
+          text = formatIncomingFile(file, null, String(e), caption)
+        }
+      }
+      if (text === undefined) continue
+
       try {
         handleUpdate(chatId, messageId, text)
         offset = Math.max(offset, u.update_id + 1)
@@ -1009,21 +1168,54 @@ export function apply(ctx: Context, config: Config): void {
   if (config.outboundEnabled !== false) {
     ctx.tools.register(defineTool({
       name: 'telegram_send',
-      description: '主动发送一条 Telegram 消息给主人（可靠 outbound：429 退避/重试/失败入 outbox 防丢失/4096 分片/MarkdownV2 自动降级）。plain=true 走纯文本（直播/进度播报推荐）；plain=false 走 MarkdownV2 渲染。',
+      description: '主动发送一条 Telegram 消息给主人（可靠 outbound：429 退避/重试/失败入 outbox 防丢失/4096 分片/MarkdownV2 自动降级）。plain=true 走纯文本（直播/进度播报推荐）；plain=false 走 MarkdownV2 渲染。'
+        + '★ **IM 信道约束**（文章《Super-agent 设计探索》§4.2 M2：「低打扰、只问直接问题、给简短结论、单次回复不超过 100 词」）：'
+        + 'Telegram 是低带宽信道，单次回复建议 **≤100 词（约 150 汉字）**——只给结论与直接问题，细节移进文件或文档。'
+        + '返回里的 `imEstWords` / `overLimit` / `hint` 报出本条的实际长度；**超限不阻止发送**（截断会破坏信息），但会提醒拆条。',
       parameters: {
         text: { type: 'string', description: '消息正文（可含 Markdown；>4096 自动分片）', required: true },
         plain: { type: 'boolean', description: 'true=纯文本直发（推荐直播用）；缺省 false=MarkdownV2 渲染' },
         chat_id: { type: 'number', description: '目标 chat id（缺省=owner 白名单）' },
       },
-      output: { schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true }, messageId: { type: 'number' }, queued: { type: 'boolean' }, error: { type: 'string' } } }, render: (_a: unknown, v: any) => [{ type: 'text', text: v.ok ? '已发送' + (v.messageId !== undefined ? ' (msg ' + v.messageId + ')' : '') : '发送失败：' + (v.queued ? '已入 outbox 保底' : (v.error ?? '未知')) }] },
+      output: {
+        schema: {
+          type: 'object', additionalProperties: false, properties: {
+            ok: { type: 'boolean', required: true },
+            messageId: { type: 'number' },
+            queued: { type: 'boolean' },
+            error: { type: 'string' },
+            /** IM 信道长度读数（文章 §4.2 M2）：本条字符数 */
+            imChars: { type: 'number' },
+            /** 估算词数（CJK ÷ 1.5 + 拉丁词；URL 算 1 词） */
+            imEstWords: { type: 'number' },
+            /** 是否超过 IM 建议的 100 词 */
+            overLimit: { type: 'boolean' },
+            /** 超限时的人话提示；未超限为空串（不加噪音） */
+            hint: { type: 'string' },
+          },
+        },
+        render: (_a: unknown, v: any) => [{
+          type: 'text',
+          text: (v.ok
+            ? '已发送' + (v.messageId !== undefined ? ' (msg ' + v.messageId + ')' : '')
+            : '发送失败：' + (v.queued ? '已入 outbox 保底' : (v.error ?? '未知')))
+            + (typeof v.hint === 'string' && v.hint !== '' ? '\n' + v.hint : ''),
+        }],
+      },
       async execute(args: { text: string; plain?: boolean; chat_id?: number }) {
         if (ownerChatId === null) {
           return { ok: false, error: 'owner 未绑定：请在配置 ownerChatId 或先发一条消息完成绑定' }
         }
         const chatId = args.chat_id ?? ownerChatId
         const plain = args.plain ?? false
+        // IM 信道长度度量（纯函数；只报不改 —— 截断会破坏信息）
+        const im = measureImLength(args.text)
+        if (im.overLimit) {
+          logger.info('send 超 IM 建议长度 chat=' + chatId + ' estWords=' + im.estWords + ' chars=' + im.chars)
+        }
         logger.info('send ' + (plain ? 'plain' : 'mdv2') + ' chat=' + chatId + ' len=' + args.text.length)
-        return await push(chatId, args.text, plain)
+        const r = await push(chatId, args.text, plain)
+        return { ...r, imChars: im.chars, imEstWords: im.estWords, overLimit: im.overLimit, hint: im.hint }
       },
     }))
 

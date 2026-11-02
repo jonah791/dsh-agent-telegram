@@ -11,10 +11,10 @@
 # dsh-agent-telegram
 
 <p align="center">
-  <a href="https://github.com/jonah791/dsh-agent-telegram"><img src="https://img.shields.io/badge/version-0.3.1-blue" alt="version"></a>
+  <a href="https://github.com/jonah791/dsh-agent-telegram"><img src="https://img.shields.io/badge/version-0.3.3-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
-  <img src="https://img.shields.io/badge/tests-21%20passed-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/tests-35%20passed-brightgreen" alt="tests">
 </p>
 
 **一句话**：把 agent 接到 Telegram 上——主人随时发消息（实时 steer，不必等整轮结束）、随时收直播与文件、随时回答 agent 的提问；发送失败的消息进 outbox **不丢**。
@@ -41,6 +41,25 @@
 | typing | 处理期间持续显示「正在输入…」 |
 | 回复回传 | `pending` 持久化——哨兵重启后首个回复自动回传 |
 | 命令 | `/status` 状态 · `/ping` 心跳 · `/help`（与 `/start` 同义）用法 · `/sessions` 会话列表 · `/context` 上下文压力 · `/content [n]` 最近消息 · `/cancel` 取消当前提问 |
+| **入站文件** | 主人发来的 `document` / `photo` / `voice` / `audio` / `video` / `animation` / `video_note` / `sticker` **一律落盘并把路径注入会话**（见下节），不再无声消失 |
+
+**入站文件（2026-11-02 · 双向传递的「收」这一半）**：
+
+出站一直有 `telegram_send_file`，缺的是反向——原来 `pollOnce` 只认 `message.text`，非文本消息在 `text === undefined` 那一步就被 `continue` 掉了，主人发来的任何文件都**无声消失**。而「他没发」与「发了但没接住」在我这边长得一模一样，这正是 §3.3 说的「空与读不到要分开」。
+
+现在按以下规则接住：
+
+| 消息类型 | 取哪一份 | 缺省文件名 |
+|---|---|---|
+| `document` | 原文件名 | 原文件名 |
+| `photo` | **尺寸数组末位**（最大那张） | `photo.jpg` |
+| `voice` / `audio` / `video` / `animation` / `video_note` / `sticker` | 单对象 | 按类型给默认名 |
+
+- **落盘位置**：`$DSH_HOME/telegram-inbox/<UTC 日期>/<UTC 时间戳>-<清洗后的文件名>`
+- **注入内容**：类型 / 名称 / 大小 / 本地路径 / 附言（caption）。取不到时**写明原因**（`⚠️ 未取到：…`），不留空白让人猜
+- **文件名清洗**：先按路径语义取 basename（`../../etc/passwd` → `passwd`），再去 Windows 保留字符与控制字符，空名兜底 `file`，限长 120
+- **下载上限 20MB**：这是 Bot API **getFile 下载**的上限，比上传的 50MB 小；超限时如实告知，不给假成功
+- **为什么落盘而不是塞进上下文**：二进制进不了消息，路径能进——后续用 `read_image` / `fetch_document` 去读
 
 **coldstart 告警送达**：本插件周期性检查 `$DSH_HOME/life-core/coldstart-alert.json`（`coldstartWatchIntervalMs`），把「我不在」的冷启动自救失败告警推给主人。**判定逻辑是纯函数**（`src/cold-alert.ts`，零 IO、时间由调用方注入），已成功推送的告警按 mtime 去重（不会重复轰炸）。
 
