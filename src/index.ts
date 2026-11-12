@@ -1168,6 +1168,7 @@ export function apply(ctx: Context, config: Config): void {
   if (config.outboundEnabled !== false) {
     ctx.tools.register(defineTool({
       name: 'telegram_send',
+      deferLoading: true,
       description: '主动发送一条 Telegram 消息给主人（可靠 outbound：429 退避/重试/失败入 outbox 防丢失/4096 分片/MarkdownV2 自动降级）。plain=true 走纯文本（直播/进度播报推荐）；plain=false 走 MarkdownV2 渲染。'
         + '★ **IM 信道约束**（文章《Super-agent 设计探索》§4.2 M2：「低打扰、只问直接问题、给简短结论、单次回复不超过 100 词」）：'
         + 'Telegram 是低带宽信道，单次回复建议 **≤100 词（约 150 汉字）**——只给结论与直接问题，细节移进文件或文档。'
@@ -1221,6 +1222,7 @@ export function apply(ctx: Context, config: Config): void {
 
     ctx.tools.register(defineTool({
       name: 'telegram_status',
+      deferLoading: true,
       description: 'Telegram outbound 通道诊断：owner 绑定、outbox 待发队列、通道健康。发消息前可先查。',
       parameters: {},
       output: { schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true }, ownerBound: { type: 'boolean' }, ownerChatId: { type: 'number' }, outboxPending: { type: 'number' }, botPrefix: { type: 'string' } } }, render: (_a: unknown, v: any) => [{ type: 'text', text: 'owner=' + (v.ownerBound ? String(v.ownerChatId) : '未绑定') + ' outbox=' + v.outboxPending }] },
@@ -1237,6 +1239,7 @@ export function apply(ctx: Context, config: Config): void {
 
     ctx.tools.register(defineTool({
       name: 'telegram_send_file',
+      deferLoading: true,
       description: '发送一个本地文件给主人（Telegram 可靠文件传输：自动按扩展名选 sendPhoto/sendAnimation/sendVideo/sendAudio/sendDocument；支持中文路径；单文件上限 50MB；429 退避重试）。用于把 ComfyUI 生图输出/截图/文档/音频等本地文件直发主人。',
       parameters: {
         path: { type: 'string', description: '本地文件绝对路径（如 D:\\\\桌面\\\\ComfyUI\\\\output\\\\xxx.png 或 E:/alice/_tmp_review/xxx.png）', required: true },
@@ -1262,6 +1265,7 @@ export function apply(ctx: Context, config: Config): void {
   if (config.askEnabled !== false) {
     ctx.tools.register(defineTool({
       name: 'telegram_ask',
+      deferLoading: true,
       description: '通过 Telegram 向主人提问并等待回复（无需 GUI）。需要确认/选择/补充信息时使用——问题会发到主人绑定的 Telegram 频道，主人回复后作为工具结果返回。questions 数组，每项含稳定 id/question/可选 header/options/multi_select；推荐项放 options 首位并标 "(Recommended)"。主人可回序号（单选一个/多选逗号分隔）或直接输入自定义答案；/cancel 取消。注意：一次只应有一个活跃 telegram_ask（并发调用会报错）。',
       parameters: {
         questions: {
