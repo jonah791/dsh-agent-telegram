@@ -1521,6 +1521,55 @@ export function apply(ctx: Context, config: Config): void {
     }))
 
     ctx.tools.register(defineTool({
+      name: 'telegram_session',
+      deferLoading: true,
+      description: '查电报当前绑定的目标会话与判定依据（只读诊断）：目标会话 id、是否钉住、判定原因（pinned / fresher-session / fresh-pick / main-session / no-candidate）、该会话是否可用、以及最新几个候选会话的最后真人消息时间。用于回答「主人的电报消息现在会进哪个会话」「为什么是它」，不需要发消息给主人。',
+      parameters: {},
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ok: { type: 'boolean', required: true },
+            target: { type: 'string' },
+            pinned: { type: 'string' },
+            reason: { type: 'string', required: true },
+            agentLive: { type: 'boolean' },
+            targetLastUserMessageAt: { type: 'string' },
+            candidates: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: { id: { type: 'string', required: true }, lastUserMessageAt: { type: 'string', required: true } },
+              },
+            },
+          },
+        },
+        render: (_a: unknown, v: any) => [{
+          type: 'text',
+          text: '目标=' + (v.target ?? '（无）') + (v.agentLive ? '（可用）' : '')
+            + ' · 依据=' + v.reason + ' · 钉住=' + (v.pinned ?? '无') + '\n候选：'
+            + ((v.candidates ?? []).map((c: any) => c.id + '@' + c.lastUserMessageAt).join(' · ') || '（无）'),
+        }],
+      },
+      async execute() {
+        const target = resolveTargetSessionId()
+        const acts = collectActivities().slice().sort((a, b) => b.lastUserMessageAt - a.lastUserMessageAt)
+        const mine = acts.find((a) => a.id === target)
+        return {
+          ok: target !== null,
+          target: target ?? undefined,
+          pinned: pinnedSessionId ?? undefined,
+          reason: lastResolveReason,
+          agentLive: agentLive(target),
+          targetLastUserMessageAt: mine !== undefined ? fmtClock(mine.lastUserMessageAt) : undefined,
+          candidates: acts.slice(0, 5).map((a) => ({ id: a.id, lastUserMessageAt: fmtClock(a.lastUserMessageAt) })),
+        }
+      },
+    }))
+
+    ctx.tools.register(defineTool({
       name: 'telegram_send_file',
       deferLoading: true,
       description: '发送一个本地文件给主人（Telegram 可靠文件传输：自动按扩展名选 sendPhoto/sendAnimation/sendVideo/sendAudio/sendDocument；支持中文路径；单文件上限 50MB；429 退避重试）。用于把 ComfyUI 生图输出/截图/文档/音频等本地文件直发主人。',

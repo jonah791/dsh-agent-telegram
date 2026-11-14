@@ -2,7 +2,7 @@
   DSH 插件生态公约声明（plugin-ecosystem-convention · 组合优先/声明清晰/兼容优先）
   purpose: Telegram 一体化通道——inbound（长轮询 getUpdates 收主人消息 → 注入/steer 主会话，回复回传）+ outbound（telegram_send / telegram_status / telegram_send_file：429 退避、4096 分片、MarkdownV2 降级、失败入 outbox 防丢失）+ telegram_ask（把问题发到主人电报并挂起等回复）+ coldstart 告警送达
   inject: 'agents','sessions','tools'
-  tools: telegram_send, telegram_status, telegram_send_file, telegram_ask, telegram_switch, telegram_edit
+  tools: telegram_send, telegram_status, telegram_session, telegram_send_file, telegram_ask, telegram_switch, telegram_edit
   runtime: host-only
   envDeps: **必须**有 Telegram Bot Token（Config `botToken`，或 `DSH_HOME/.credentials.yaml` 的 `refs.TELEGRAM_BOT_TOKEN` 兜底）· 需能访问 api.telegram.org（走代理时依赖 `NODE_USE_ENV_PROXY=1`，由守护进程注入）· owner 白名单需先绑定（配置 `ownerChatId` 或主人先发一条消息）
   boundary: 只有 owner 可用（非 owner 消息**静默忽略**）；token/chat id 属凭据，**只进组合 patch 或凭据文件，绝不进源码与 README**；不写记忆库、不访问未知会话
@@ -27,6 +27,7 @@
 |------|--------------------------|
 | `telegram_send` | 主动发送一条 Telegram 消息给主人（可靠 outbound：429 退避/重试/失败入 outbox 防丢失/4096 分片/MarkdownV2 自动降级）。`plain=true` 走纯文本（直播/进度播报推荐）；`plain=false` 走 MarkdownV2 渲染。参数：`text`（必需，>4096 自动分片）、`plain`、`chat_id`（缺省 = owner 白名单） |
 | `telegram_status` | Telegram outbound 通道诊断：owner 绑定、outbox 待发队列、通道健康。发消息前可先查 |
+| `telegram_session` | **目标会话只读诊断**（2026-11-15 新增）：当前目标会话 id、是否钉住、判定依据（`pinned` / `fresher-session` / `fresh-pick` / `main-session` / `no-candidate`）、该会话是否可用、最新 5 个候选会话的最后真人消息时间。**不需要给主人发消息**就能回答「他现在发的电报会进哪个会话、为什么是它」——这是验收「动态跟随」的自证手段 |
 | `telegram_send_file` | 发送一个本地文件给主人（可靠文件传输：自动按扩展名选 `sendPhoto`/`sendAnimation`/`sendVideo`/`sendAudio`/`sendDocument`；支持中文路径；**单文件上限 50MB**；429 退避重试）。用于把生图输出/截图/文档/音频等本地文件直发主人。参数：`path`（必需，本地文件绝对路径）、`caption`（≤1024 字符纯文本）、`chat_id` |
 | `telegram_ask` | 通过 Telegram 向主人提问并等待回复（无需 GUI）。问题发到主人绑定的频道，主人回复后作为工具结果返回。`questions` 数组，每项含稳定 `id`/`question`/可选 `header`/`options`/`multi_select`；推荐项放 `options` 首位并标 `(Recommended)`。主人可回序号（单选一个/多选逗号分隔）或直接输入自定义答案；`/cancel` 取消。**一次只应有一个活跃 `telegram_ask`**（并发调用会报错） |
 
