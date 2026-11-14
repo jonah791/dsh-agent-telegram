@@ -34,6 +34,10 @@ import { basename, join } from 'node:path'
 import { decideColdAlertPush, type ColdStartAlertPayload } from './cold-alert.ts'
 import { decidePollAlert, decidePollRecovery } from './poll-alert.ts'
 import { measureImLength } from './im-length.ts'
+import {
+  diffSwitch, readSwitchOverride, resolveSwitch, switchPath,
+  type SwitchOverride, type SwitchSource, type SwitchState,
+} from './switch.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -220,6 +224,21 @@ const logFile = () => join(homeDir(), 'telegram.log')
 const pendingFile = () => join(homeDir(), 'telegram-pending.json')
 const outboxFile = () => join(homeDir(), 'telegram-outbox.json')
 
+// ════════════════════════ 运行时开关（2026-11-15） ════════════════════════
+// 纯逻辑住在 ./switch.ts —— 抽出去的理由：那三件事（读 override / 合成生效值 / 算变更）
+// 只依赖路径与对象，抽出来才能被单测直接跑，不必为了测一条「优先级」把整个
+// `@deepseek-ai/*` 依赖图拉进测试进程。
+//
+// 背景（主人 2026-11-15 01:09 原话「**能通信但没有开关**」）：
+// `inboundEnabled` / `outboundEnabled` / `askEnabled` 三个配置项原本是**启动期决策**
+// （`if (config.xxxEnabled !== false)` 在 `apply()` 里只判一次），于是「关掉」=
+// 根本不注册工具 / 根本不启动轮询 ⇒ 想改回来**必须重启 web**。
+// 通信本身没坏（日志里 inbound/outbound 都在跑），缺的是**运行时可拨的开关**。
+//
+// 真源三层（前者覆盖后者）：运行时 override（落盘、跨重启保留）> 配置（yml 冷启动基线）> 缺省 true。
+// 判据：拨开关**不重启**、**立刻生效**、**重启后仍是拨过的状态**。
+export const switchFile = () => switchPath(homeDir())
+
 function tgLog(level: 'info' | 'warn' | 'error', event: string, detail?: string): void {
   const line = '[' + new Date().toISOString() + '] [' + level + '] ' + event + (detail ? ' ' + detail : '')
   console.log('[dsh-agent-telegram] ' + line)
@@ -297,6 +316,42 @@ export function apply(ctx: Context, config: Config): void {
     } catch { /* 无凭据文件：保持 config 值 */ }
   }
   tgLog('info', 'apply (HMR probe)', 'inbound=' + String(config.inboundEnabled) + ' outbound=' + String(config.outboundEnabled))
+
+  // ════════ 运行时开关：内存态 + 落盘（2026-11-15） ════════
+  // 每次拨动都重算 ⇒ `loop()` 与工具执行处**读实时值**，不再缓存启动期的判断。
+  let swOverride = readSwitchOverride(switchFile())
+  let swResolved = resolveSwitch(config, swOverride)
+  let sw = swResolved.state
+
+  function snapshotSwitch() {
+    return {
+      inbound: sw.inbound,
+      outbound: sw.outbound,
+      ask: sw.ask,
+      source: swResolved.source,
+      updatedAt: swOverride.updatedAt ?? '',
+      path: switchFile(),
+    }
+  }
+
+  /**
+   * 拨开关：写内存 → 落盘 → 重算生效值。**立刻生效**（不重启 web）。
+   * 只改传进来的键，未传的保持原值（部分更新，避免「改一个不小心把另两个重置」）。
+   */
+  function setSwitch(patch: { inbound?: boolean; outbound?: boolean; ask?: boolean }) {
+    swOverride = { ...swOverride, ...patch, updatedAt: new Date().toISOString() }
+    try {
+      mkdirSync(homeDir(), { recursive: true })
+      writeFileSync(switchFile(), JSON.stringify(swOverride, null, 2), 'utf8')
+    } catch (e) {
+      // 落盘失败不能让内存态失效——本次照样生效，只是重启后会丢
+      tgLog('warn', '开关落盘失败（内存态仍生效，重启后会回落）', String(e))
+    }
+    swResolved = resolveSwitch(config, swOverride)
+    sw = swResolved.state
+    tgLog('info', 'switch', 'inbound=' + String(sw.inbound) + ' outbound=' + String(sw.outbound) + ' ask=' + String(sw.ask))
+    return snapshotSwitch()
+  }
 
   // ── 共享状态：owner / offset / pending（inbound 用） + outbox（outbound 用） ──
   let ownerChatId: number | null = config.ownerChatId ?? null
@@ -836,6 +891,37 @@ export function apply(ctx: Context, config: Config): void {
       void sendText(chatId, 'pong ' + new Date().toISOString())
       return
     }
+
+    // ── 运行时开关命令（2026-11-15 · 主人「能通信但没有开关」）──
+    // ⚠ **故意不给「全关 / /off 管 inbound」**：inbound 一关，主人从这条通道发的任何命令
+    //   都收不到 ⇒ 自锁，只能回 GUI 用 telegram_switch 打开。所以：
+    //   · 命令只控制 outbound（「不打扰」方向，安全）
+    //   · inbound 只在工具层控制（拨错也能从 GUI 拨回）
+    if (trimmed === '/switch') {
+      const snap = snapshotSwitch()
+      void sendText(chatId,
+        'inbound ' + (snap.inbound ? '开' : '关') + '（' + snap.source.inbound + '）'
+        + ' · outbound ' + (snap.outbound ? '开' : '关') + '（' + snap.source.outbound + '）'
+        + ' · ask ' + (snap.ask ? '开' : '关') + '（' + snap.source.ask + '）'
+        + (snap.updatedAt !== '' ? '\n最后拨动 ' + snap.updatedAt : ''))
+      return
+    }
+    if (trimmed === '/mute') {
+      setSwitch({ outbound: false })
+      // 这一条用 sendText 直发、不走 outbound 工具 ⇒ 关掉之后**仍能送达确认**（否则主人不知道生效没有）
+      void sendText(chatId, '已静音：我不再主动推送（这条是最后一条）。\n发 /unmute 恢复；/switch 看状态。')
+      return
+    }
+    if (trimmed === '/unmute') {
+      const snap = setSwitch({ outbound: true })
+      void sendText(chatId, '已恢复推送。inbound ' + (snap.inbound ? '开' : '关') + ' · outbound 开 · ask ' + (snap.ask ? '开' : '关'))
+      return
+    }
+    if (trimmed === '/on') {
+      setSwitch({ inbound: true, outbound: true, ask: true })
+      void sendText(chatId, '已全开：inbound 开 · outbound 开 · ask 开')
+      return
+    }
     if (trimmed === '/sessions') {
       const lines = ctx.sessions.list().map((s) => {
         const dep = s.header?.delegationDepth ?? 0
@@ -1062,6 +1148,13 @@ export function apply(ctx: Context, config: Config): void {
       return
     }
     while (!stopped) {
+      // 运行时开关（2026-11-15）：关闭态**不拉取，但循环不停**。
+      // 旧实现把 `inboundEnabled` 判在 apply() 里一次 ⇒ 关掉就根本不起循环，开回来必须重启 web。
+      // 现在改成「常驻循环 + 每轮查开关」⇒ 拨 `telegram_switch(inbound:false)` 立刻停收、拨回立刻续收。
+      if (!sw.inbound) {
+        await new Promise((r) => setTimeout(r, 1000))
+        continue
+      }
       if (!polling) {
         polling = true
         try { await pollOnce() } catch (e) { tgLog('warn', 'poll 异常', String(e)) }
@@ -1081,7 +1174,11 @@ export function apply(ctx: Context, config: Config): void {
       '\nagent 状态: ' + (agent !== undefined ? String(agent.status) : '?') +
       '\nowner chat: ' + String(ownerChatId ?? '未绑定') +
       '\npoll offset: ' + offset + (pending !== null ? ' | pending 回复中' : '') +
-      '\noutbox 待发: ' + outbox.length
+      '\noutbox 待发: ' + outbox.length +
+      '\n开关: inbound ' + (sw.inbound ? '开' : '关')
+        + ' · outbound ' + (sw.outbound ? '开' : '关')
+        + ' · ask ' + (sw.ask ? '开' : '关') +
+      (swOverride.updatedAt !== undefined ? '\n最后拨动 ' + swOverride.updatedAt : '')
     )
   }
 
@@ -1093,6 +1190,10 @@ export function apply(ctx: Context, config: Config): void {
       '/sessions 会话列表\n' +
       '/context 上下文压力（events/消息数）\n' +
       '/content [n] 最近 n 条消息摘要（默认 3）\n' +
+      '/switch 三个开关的状态（inbound 收 / outbound 发 / ask 问）\n' +
+      '/mute 静音：不再主动推送，对话照常\n' +
+      '/unmute 恢复推送\n' +
+      '/on 全开\n' +
       '其他消息 → 注入主会话（空闲=正常对话；忙碌=实时干预）'
     )
   }
@@ -1164,8 +1265,11 @@ export function apply(ctx: Context, config: Config): void {
     return { ok: false, queued: true, error: '即时发送失败，已入 outbox 保底重发' }
   }
 
-  // 工具注册（outbound）
-  if (config.outboundEnabled !== false) {
+  // 工具注册（outbound）——**始终注册**（2026-11-15）
+  // 旧实现：`if (config.outboundEnabled !== false) { ...注册三个工具... }`
+  //   ⇒ 关掉等于工具根本不存在，想开回来必须重启 web。
+  // 现在：始终注册，**执行时查 `sw.outbound`**，返回结构化错误让调用方看得见「为什么没发」。
+  {
     ctx.tools.register(defineTool({
       name: 'telegram_send',
       deferLoading: true,
@@ -1204,6 +1308,9 @@ export function apply(ctx: Context, config: Config): void {
         }],
       },
       async execute(args: { text: string; plain?: boolean; chat_id?: number }) {
+        if (!sw.outbound) {
+          return { ok: false, error: 'outbound 已关闭：telegram_switch(outbound:true) 可立即打开（无需重启）' }
+        }
         if (ownerChatId === null) {
           return { ok: false, error: 'owner 未绑定：请在配置 ownerChatId 或先发一条消息完成绑定' }
         }
@@ -1248,6 +1355,9 @@ export function apply(ctx: Context, config: Config): void {
       },
       output: { schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true }, messageId: { type: 'number' }, kind: { type: 'string' }, error: { type: 'string' } } }, render: (_a: unknown, v: any) => [{ type: 'text', text: v.ok ? '文件已发送 (' + (v.kind ?? 'file') + ')' + (v.messageId !== undefined ? ' msg=' + v.messageId : '') : '文件发送失败：' + (v.error ?? '未知') }] },
       async execute(args: { path: string; caption?: string; chat_id?: number }) {
+        if (!sw.outbound) {
+          return { ok: false, error: 'outbound 已关闭：telegram_switch(outbound:true) 可立即打开（无需重启）', kind: 'document' }
+        }
         if (ownerChatId === null) {
           return { ok: false, error: 'owner 未绑定：请在配置 ownerChatId 或先发一条消息完成绑定', kind: 'document' }
         }
@@ -1258,11 +1368,61 @@ export function apply(ctx: Context, config: Config): void {
     }))
   }
 
+  // ════════════════════════ telegram_switch：运行时开关（2026-11-15） ════════════════════════
+  // 主人原话「能通信但没有开关」—— 三个开关原来是启动期决策，改一次要重启 web。
+  // 这个工具把它们变成**运行时可拨**：拨完立刻生效，落盘后跨重启保留。
+  ctx.tools.register(defineTool({
+    name: 'telegram_switch',
+    deferLoading: true,
+    description: '运行时开关 Telegram 三个通道：inbound（收，轮询主人消息并注入会话）/ outbound（发，telegram_send 与 send_file）/ ask（问，telegram_ask）。'
+      + '**拨完立刻生效、不需要重启 web**；状态落盘到 $DSH_HOME/telegram-switch.json，重启后仍是拨过的值。'
+      + '不给任何参数 = 只读当前状态，并报出每个开关的来源：runtime（拨过）/ config（跟着 yml）/ default（缺省 true）。',
+    parameters: {
+      inbound: { type: 'boolean', description: '收：是否轮询接收主人消息（false = 停收但循环不停，拨回立刻续收）' },
+      outbound: { type: 'boolean', description: '发：telegram_send / telegram_send_file 是否可用' },
+      ask: { type: 'boolean', description: '问：telegram_ask 是否可用（还要求 inbound 开着，否则答案收不到）' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false, properties: {
+          inbound: { type: 'boolean', required: true },
+          outbound: { type: 'boolean', required: true },
+          ask: { type: 'boolean', required: true },
+          source: {
+            type: 'object', additionalProperties: false, properties: {
+              inbound: { type: 'string' }, outbound: { type: 'string' }, ask: { type: 'string' },
+            },
+          },
+          updatedAt: { type: 'string' },
+          path: { type: 'string' },
+          changed: { type: 'string' },
+        },
+      },
+      render: (_a: unknown, v: any) => [{
+        type: 'text',
+        text: 'inbound ' + (v.inbound ? '开' : '关') + '（' + String(v.source?.inbound ?? '?') + '）'
+          + ' · outbound ' + (v.outbound ? '开' : '关') + '（' + String(v.source?.outbound ?? '?') + '）'
+          + ' · ask ' + (v.ask ? '开' : '关') + '（' + String(v.source?.ask ?? '?') + '）'
+          + (typeof v.changed === 'string' && v.changed !== '' ? '\n本次变更：' + v.changed : '\n（未变更）')
+          + (typeof v.updatedAt === 'string' && v.updatedAt !== '' ? '\n最后拨动：' + v.updatedAt : ''),
+      }],
+    },
+    async execute(args: { inbound?: boolean; outbound?: boolean; ask?: boolean }) {
+      // 只把「给了且真的不同」的键挑出来 —— 重复拨同一个值不写盘、也不留假变更记录
+      // （「我拨过」与「它本来就是那个值」是两件事，不能混成一条变更日志）
+      const { patch, changed } = diffSwitch(sw, args)
+      if (changed === '') return { ...snapshotSwitch(), changed: '' }
+      return { ...setSwitch(patch), changed }
+    },
+  }))
+
   // ════════════════════════ telegram_ask：电报提问工具（2026-09-07 新增） ════════════════════════
   // 模型侧工具：把问题发到 owner 电报 → 挂起等待回复（inbound 消息作为答案）→
   // 全部答完返回 answers（不进 GUI 弹窗，主人远程即可作答）。不依赖 outbound 工具集
   // （inbound 轮询收答案 + sendText 发问题）；HMR 卸载时 reject 挂起调用。
-  if (config.askEnabled !== false) {
+  // 始终注册（2026-11-15）：旧实现在 `if (config.askEnabled !== false)` 里 ⇒ 关掉要重启才能开回。
+  // 现在改成始终注册、执行时查 `sw.ask`，并**同时要求 inbound 开着**（答案靠轮询收，inbound 关了 ask 必然等不到）。
+  {
     ctx.tools.register(defineTool({
       name: 'telegram_ask',
       deferLoading: true,
@@ -1319,6 +1479,13 @@ export function apply(ctx: Context, config: Config): void {
         render: (_a: unknown, v: any) => [{ type: 'text', text: v.answers.map((x: any) => x.id + '=' + (x.custom ?? x.selected.join(','))).join('; ') }],
       },
       async execute(args: { questions: { id: string; question: string; header?: string; options?: { label: string; description?: string }[]; multi_select?: boolean }[] }, exec) {
+        if (!sw.ask) {
+          throw new Error('telegram_ask 已关闭：telegram_switch(ask:true) 可立即打开（无需重启）')
+        }
+        // 答案靠 inbound 轮询收 —— inbound 关着时 ask 必然等到超时，提前说清楚而不是让调用方干等 10 分钟
+        if (!sw.inbound) {
+          throw new Error('telegram_ask 需要 inbound 开着（答案靠轮询收取），当前 inbound 已关：telegram_switch(inbound:true)')
+        }
         if (ownerChatId === null) {
           throw new Error('owner 未绑定：请在配置 ownerChatId 或先发一条消息完成绑定')
         }
@@ -1368,7 +1535,9 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   // ════════════════════════ 生命周期 ════════════════════════
-  if (config.outboundEnabled !== false) loadOutbox()
+  // 始终加载 outbox（2026-11-15）：outbound 现在**运行时**可开，启动时不加载会导致
+  // 「打开之后 outbox 是空的、之前攒的消息不见了」。要不要真的发，在 flush 处按 `sw.outbound` 判。
+  loadOutbox()
 
   // HMR/卸载清理：清 typing 心跳 + pending 内存态 + 重试队列 + activeAsk
   ctx.effect(() => () => {
@@ -1387,20 +1556,21 @@ export function apply(ctx: Context, config: Config): void {
   // 启动：inbound 轮询 + outbound flush
   ctx.effect(() => {
     stopped = false
-    if (config.outboundEnabled !== false && outbox.length > 0) {
+    if (sw.outbound && outbox.length > 0) {
       tgLog('info', '启动 flush outbox', 'count=' + outbox.length)
       void flushOutbox()
     }
-    if (config.inboundEnabled !== false) {
-      tgLog('info', 'loop start', 'delay=' + String(config.startDelayMs ?? 5000) + 'ms offset=' + offset)
-      setTimeout(() => {
-        if (stopped) return
-        void precheckWebhook()
-        void loop()
-      }, config.startDelayMs ?? 5000)
-    }
+    // 轮询**始终启动**（2026-11-15）：`loop()` 内部每轮查 `sw.inbound`，
+    // 关闭态只 sleep 不拉取 ⇒ 拨回来立刻续收，不需要重启 web。
+    tgLog('info', 'loop start', 'delay=' + String(config.startDelayMs ?? 5000) + 'ms offset=' + offset + ' inbound=' + String(sw.inbound))
+    setTimeout(() => {
+      if (stopped) return
+      void precheckWebhook()
+      void loop()
+    }, config.startDelayMs ?? 5000)
     const flushTimer = setInterval(() => {
-      if (outbox.length > 0) void flushOutbox()
+      // 关闭态**不丢消息**：outbox 原样留着，打开后下一次 flush 照发
+      if (sw.outbound && outbox.length > 0) void flushOutbox()
     }, config.flushIntervalMs ?? 60000)
 
     // coldstart 告警送达（2026-09-11）：life-core 自救失败只落盘告警，插件内部无法通知主人。
