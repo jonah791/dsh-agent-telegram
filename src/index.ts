@@ -33,7 +33,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { decideColdAlertPush, type ColdStartAlertPayload } from './cold-alert.ts'
 import { decidePollAlert, decidePollRecovery } from './poll-alert.ts'
-import { resolveTargetSession, type SessionActivity } from './session-target.ts'
+import { isRealUserMessage, resolveTargetSession, type SessionActivity } from './session-target.ts'
 import { measureImLength } from './im-length.ts'
 import { markdownToTelegramHtml, smartChunks, stripMarkdown } from './format.ts'
 import {
@@ -848,8 +848,8 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.on('session/event', (session, event) => {
     if (!isTopLevelSession(session)) return // 只有顶层会话能当目标
-    const ev = event as { type?: string; data?: { source?: { kind?: string } } }
-    if (ev.type !== 'user/message' || ev.data?.source?.kind !== 'user') return
+    const ev = event as { type?: string; data?: { source?: { kind?: string; rpcId?: string } } }
+    if (ev.type !== 'user/message' || !isRealUserMessage(ev.data?.source)) return
     const t = (event as { time?: number }).time ?? Date.now()
     if (t > (userActivity.get(session.id) ?? 0)) userActivity.set(session.id, t)
   })
@@ -858,9 +858,9 @@ export function apply(ctx: Context, config: Config): void {
   function scanLastRealUserMessage(session: { snapshotEvents(): readonly unknown[] }): number {
     const events = sessionEvents(session)
     for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i] as { type?: string; data?: { source?: { kind?: string } }; time?: number }
+      const ev = events[i] as { type?: string; data?: { source?: { kind?: string; rpcId?: string } }; time?: number }
       if (ev === undefined || ev.type !== 'user/message') continue
-      if (ev.data?.source?.kind !== 'user') continue
+      if (!isRealUserMessage(ev.data?.source)) continue
       return ev.time ?? 0
     }
     return 0

@@ -28,6 +28,24 @@ export interface SessionActivity {
   lastUserMessageAt: number
 }
 
+/**
+ * 判断一条 `user/message` 是不是**主人本人**发的。
+ *
+ * `source.kind === 'user'` 不够：守护重启后注入的「web 已重启，请继续」也带
+ * `kind: 'user'`（2026-11-15 实测）。它与真主人消息的稳定差别在 `rpcId`：
+ *   · 真主人消息（GUI 客户端）：`rpcId` 是 uuid，且另带 `clientTimeZone`
+ *   · 守护生命周期注入：`rpcId` 形如 `dsh-lifecycle-<毫秒>`
+ * 这里只排除 lifecycle 前缀——比「要求 clientTimeZone 存在」更窄，不会误伤将来
+ * 别的真实客户端（ACP / SDK / 移动端）发来的消息。
+ *
+ * 不做排除的后果不是小事：每次重启都会把「被恢复的那个会话」标成「主人刚说话」，
+ * 电报目标就跟着重启跳到那个会话 —— 与要消灭的漂移是同一形状。
+ */
+export function isRealUserMessage(source: { kind?: string; rpcId?: string } | undefined): boolean {
+  if (source?.kind !== 'user') return false
+  return !(source.rpcId ?? '').startsWith('dsh-lifecycle-')
+}
+
 export type TargetReason =
   /** 显式配置压过一切（不做动态跟随） */
   | 'main-session'

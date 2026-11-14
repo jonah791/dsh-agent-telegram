@@ -15,9 +15,22 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveTargetSession, type SessionActivity } from '../src/session-target.ts'
+import { isRealUserMessage, resolveTargetSession, type SessionActivity } from '../src/session-target.ts'
 
 const T = (min: number): number => 1_700_000_000_000 + min * 60_000
+
+/** ★ 真人消息判据（2026-11-15 用 telegram_session 自证时发现）：`kind === 'user'` 不够。 */
+test('★ 守护重启注入的「请继续」不算主人说话（rpcId 形如 dsh-lifecycle-<毫秒>）', () => {
+  assert.equal(isRealUserMessage({ kind: 'user', rpcId: 'dsh-lifecycle-1794680411650' }), false)
+  // 真主人消息：uuid 型 rpcId，且带 clientTimeZone（实测两处差别，只排除 lifecycle 前缀更窄）
+  assert.equal(isRealUserMessage({ kind: 'user', rpcId: '9b7b396e-e0a6-4228-8e89-0f207d052e0b' }), true)
+  // 老事件可能没有 rpcId —— 不能因此判成「非真人」
+  assert.equal(isRealUserMessage({ kind: 'user' }), true)
+  // 非 user 来源（插件注入 / 运行时上下文 / 分身委派）一律不算
+  assert.equal(isRealUserMessage({ kind: 'runtime-context', rpcId: 'x' }), false)
+  assert.equal(isRealUserMessage({ kind: 'dsh-agent-telegram' }), false)
+  assert.equal(isRealUserMessage(undefined), false)
+})
 
 function act(id: string, min: number, depth = 0): SessionActivity {
   return { id, delegationDepth: depth, lastUserMessageAt: min === 0 ? 0 : T(min) }
