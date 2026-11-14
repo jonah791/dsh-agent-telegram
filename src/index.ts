@@ -576,6 +576,47 @@ export function apply(ctx: Context, config: Config): void {
   const TYPING_TTL_MS = 15000
   let lastGoodSessionId: string | null = null
 
+  // ════════ 会话钉住（2026-11-15）════════
+  // 旧行为：`resolveTargetSessionId()` 的第 ②③ 层是「**谁最近说话就发给谁**」⇒
+  // 主人同时在 GUI 与 Telegram 说话时，Telegram 的消息会被注入到**那个 GUI 会话**。
+  // 实测（2026-11-14）：同一句话 12:27 进 `session-3e786db2`、15:12 进 `session-03df6c83`。
+  // 这看着像「电报插件在跟另一个会话说话」，实际是**目标会话在漂移**。
+  //
+  // 新行为：**钉住第一次成功投递的会话**，之后不漂移；它失效（重启/关闭）才重新解析并覆盖钉点。
+  // 判据：一条主人消息只进一个会话；换会话必须显式 `/unpin` 或该会话真的消失。
+  const pinnedFile = () => join(homeDir(), 'telegram-session.json')
+  let pinnedSessionId: string | null = (() => {
+    try {
+      if (!existsSync(pinnedFile())) return null
+      const raw = JSON.parse(readFileSync(pinnedFile(), 'utf8')) as { sessionId?: unknown }
+      return typeof raw.sessionId === 'string' && raw.sessionId !== '' ? raw.sessionId : null
+    } catch {
+      return null // 坏文件当「没钉过」，不静默钉到错的地方
+    }
+  })()
+
+  function pinSession(id: string): void {
+    if (pinnedSessionId === id) return
+    pinnedSessionId = id
+    try {
+      mkdirSync(homeDir(), { recursive: true })
+      writeFileSync(pinnedFile(), JSON.stringify({ sessionId: id, pinnedAt: new Date().toISOString() }, null, 2), 'utf8')
+      tgLog('info', '钉住会话', 'session=' + id)
+    } catch (e) {
+      tgLog('warn', '钉住会话落盘失败（本次仍生效，重启后会重新解析）', String(e))
+    }
+  }
+
+  function unpinSession(): void {
+    pinnedSessionId = null
+    try {
+      if (existsSync(pinnedFile())) rmSync(pinnedFile(), { force: true })
+      tgLog('info', '解除会话钉住', '下条消息重新解析目标会话')
+    } catch (e) {
+      tgLog('warn', '解除钉住失败', String(e))
+    }
+  }
+
   // ── 会话不可用重试队列（2026-09-07：重启窗口期 agent 未激活时消息被直接丢弃 →
   //    入队轮询重试，agent 就绪后自动补投；retryMaxMs 上限防无限占内存） ──
   interface RetryItem { chatId: number; messageId: number; text: string; deadline: number }
@@ -770,6 +811,14 @@ export function apply(ctx: Context, config: Config): void {
   function resolveTargetSessionId(): string | null {
     // ① 显式 mainSessionId（config 直配，如主人想钉死某会话）
     if (config.mainSessionId !== undefined) return config.mainSessionId
+    // ①-a 钉住的会话（2026-11-15）：**优先于「最近活跃」，不漂移**。
+    //      旧的 ②③ 是「谁最近说话就发给谁」⇒ GUI 与 Telegram 同时用时消息会串到 GUI 会话。
+    //      这里失效（重启/关闭）才继续往下解析，成功后由 tryDeliver 重新钉住。
+    if (pinnedSessionId !== null) {
+      if (ctx.agents.get(pinnedSessionId as never) !== undefined) return pinnedSessionId
+      tgLog('warn', '钉住的会话不可用，重新解析', 'pinned=' + pinnedSessionId)
+      pinnedSessionId = null
+    }
     // ② 实时监听到的真实用户会话（本进程内最新）
     if (lastUserSessionId !== null && lastUserPromptAt > 0) {
       const agentLive = ctx.agents.get(lastUserSessionId as never)
@@ -922,6 +971,21 @@ export function apply(ctx: Context, config: Config): void {
       void sendText(chatId, '已全开：inbound 开 · outbound 开 · ask 开')
       return
     }
+    if (trimmed === '/session') {
+      const target = resolveTargetSessionId()
+      const agent = target !== null ? ctx.agents.get(target as never) : undefined
+      void sendText(chatId,
+        '钉住的会话: ' + (pinnedSessionId ?? '（未钉住，跟着最近活跃漂）')
+        + '\n当前目标: ' + (target ?? '（无）') + (agent !== undefined ? '（可用）' : '（不可用）')
+        + '\n换会话: 发 /unpin 后下一条消息会重新解析')
+      return
+    }
+    if (trimmed === '/unpin') {
+      unpinSession()
+      const target = resolveTargetSessionId()
+      void sendText(chatId, '已解除钉住，下条消息重新解析。\n现在会解析到: ' + (target ?? '（无）'))
+      return
+    }
     if (trimmed === '/sessions') {
       const lines = ctx.sessions.list().map((s) => {
         const dep = s.header?.delegationDepth ?? 0
@@ -990,8 +1054,17 @@ export function apply(ctx: Context, config: Config): void {
     if (targetId === null) {
       // 会话不可用：入重试队列（重启窗口期 agent 未激活时防丢消息）
       const retryMaxMs = config.retryMaxMs ?? 300000
-      retryQueue.push({ chatId, messageId, text: trimmed, deadline: Date.now() + retryMaxMs })
-      tgLog('warn', '会话不可用，入重试队列', 'text=' + trimmed.slice(0, 60) + ' 队列=' + retryQueue.length)
+      // 去重（2026-11-15）：同 chat + 同文只留一条。
+      // 实测教训：主人重发同一条话时，队列里那条旧的与后来新投递成功的会**各送一次**
+      // ⇒ 会话里同一句话出现两遍（2026-11-14 15:12 的「关键是找 1min 线数据」就是这样）。
+      const dup = retryQueue.findIndex((x) => x.chatId === chatId && x.text === trimmed)
+      if (dup >= 0) {
+        retryQueue[dup] = { chatId, messageId, text: trimmed, deadline: Date.now() + retryMaxMs }
+        tgLog('info', '重试队列去重（同文已在队，刷新 deadline）', 'mid=' + messageId + ' 队列=' + retryQueue.length)
+      } else {
+        retryQueue.push({ chatId, messageId, text: trimmed, deadline: Date.now() + retryMaxMs })
+        tgLog('warn', '会话不可用，入重试队列', 'text=' + trimmed.slice(0, 60) + ' 队列=' + retryQueue.length)
+      }
       void sendText(chatId, '（当前会话尚未就绪，消息已排队，稍后自动送达）')
       if (retryQueue.length === 1) pumpRetryQueue()
     }
@@ -1015,6 +1088,8 @@ export function apply(ctx: Context, config: Config): void {
         }),
       )
       tgLog('info', '注入成功', 'chat=' + chatId + ' mid=' + messageId + ' agent=' + String(agent.status))
+      // 只在**真的注入成功**之后才钉住 —— 只钉「验证过能用」的会话，不钉一个才刚解析出来的猜测
+      pinSession(targetId)
       return targetId
     } catch (e) {
       clearPending()
@@ -1175,6 +1250,7 @@ export function apply(ctx: Context, config: Config): void {
       '\nowner chat: ' + String(ownerChatId ?? '未绑定') +
       '\npoll offset: ' + offset + (pending !== null ? ' | pending 回复中' : '') +
       '\noutbox 待发: ' + outbox.length +
+      '\n钉住会话: ' + (pinnedSessionId ?? '（未钉住，跟着最近活跃漂）') +
       '\n开关: inbound ' + (sw.inbound ? '开' : '关')
         + ' · outbound ' + (sw.outbound ? '开' : '关')
         + ' · ask ' + (sw.ask ? '开' : '关') +
@@ -1190,6 +1266,8 @@ export function apply(ctx: Context, config: Config): void {
       '/sessions 会话列表\n' +
       '/context 上下文压力（events/消息数）\n' +
       '/content [n] 最近 n 条消息摘要（默认 3）\n' +
+      '/session 当前钉住的会话（消息只进这一个）\n' +
+      '/unpin 解除钉住，下条消息重新解析目标会话\n' +
       '/switch 三个开关的状态（inbound 收 / outbound 发 / ask 问）\n' +
       '/mute 静音：不再主动推送，对话照常\n' +
       '/unmute 恢复推送\n' +
