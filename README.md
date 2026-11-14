@@ -2,7 +2,7 @@
   DSH 插件生态公约声明（plugin-ecosystem-convention · 组合优先/声明清晰/兼容优先）
   purpose: Telegram 一体化通道——inbound（长轮询 getUpdates 收主人消息 → 注入/steer 主会话，回复回传）+ outbound（telegram_send / telegram_status / telegram_send_file：429 退避、4096 分片、MarkdownV2 降级、失败入 outbox 防丢失）+ telegram_ask（把问题发到主人电报并挂起等回复）+ coldstart 告警送达
   inject: 'agents','sessions','tools'
-  tools: telegram_send, telegram_status, telegram_send_file, telegram_ask
+  tools: telegram_send, telegram_status, telegram_send_file, telegram_ask, telegram_switch
   runtime: host-only
   envDeps: **必须**有 Telegram Bot Token（Config `botToken`，或 `DSH_HOME/.credentials.yaml` 的 `refs.TELEGRAM_BOT_TOKEN` 兜底）· 需能访问 api.telegram.org（走代理时依赖 `NODE_USE_ENV_PROXY=1`，由守护进程注入）· owner 白名单需先绑定（配置 `ownerChatId` 或主人先发一条消息）
   boundary: 只有 owner 可用（非 owner 消息**静默忽略**）；token/chat id 属凭据，**只进组合 patch 或凭据文件，绝不进源码与 README**；不写记忆库、不访问未知会话
@@ -14,14 +14,14 @@
   <a href="https://github.com/jonah791/dsh-agent-telegram"><img src="https://img.shields.io/badge/version-0.3.3-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
-  <img src="https://img.shields.io/badge/tests-35%20passed-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/tests-23%20passed-brightgreen" alt="tests">
 </p>
 
 **一句话**：把 agent 接到 Telegram 上——主人随时发消息（实时 steer，不必等整轮结束）、随时收直播与文件、随时回答 agent 的提问；发送失败的消息进 outbox **不丢**。
 
 **为什么值得用**：GUI 不是随时都在。这条通道让 agent 的**存在与告警可达**——agent 不在场时（例如冷启动自救失败、web 起来了但会话没被激活），告警需要一条**比 DSH 自身更宽的外部路径**才能送到人手里，Telegram 就是那条路径。同时它是**可靠**的：offset 至少一次语义 + pending 持久化保证重启窗口不丢消息与回复；outbox 持久化保证发送失败的消息不会蒸发；MarkdownV2 解析失败自动降级纯文本（**内容必达优先于格式**）。
 
-## 能力（4 个工具）
+## 能力（5 个工具）
 
 | 工具 | 用途（描述取自源码，逐字） |
 |------|--------------------------|
@@ -30,17 +30,20 @@
 | `telegram_send_file` | 发送一个本地文件给主人（可靠文件传输：自动按扩展名选 `sendPhoto`/`sendAnimation`/`sendVideo`/`sendAudio`/`sendDocument`；支持中文路径；**单文件上限 50MB**；429 退避重试）。用于把生图输出/截图/文档/音频等本地文件直发主人。参数：`path`（必需，本地文件绝对路径）、`caption`（≤1024 字符纯文本）、`chat_id` |
 | `telegram_ask` | 通过 Telegram 向主人提问并等待回复（无需 GUI）。问题发到主人绑定的频道，主人回复后作为工具结果返回。`questions` 数组，每项含稳定 `id`/`question`/可选 `header`/`options`/`multi_select`；推荐项放 `options` 首位并标 `(Recommended)`。主人可回序号（单选一个/多选逗号分隔）或直接输入自定义答案；`/cancel` 取消。**一次只应有一个活跃 `telegram_ask`**（并发调用会报错） |
 
+| `telegram_switch` | **运行时开关**（2026-11-15 新增）：拨 `inbound`（收）/ `outbound`（发）/ `ask`（问），**拨完立刻生效、不需要重启 web**；落盘 `$DSH_HOME/telegram-switch.json`，重启后仍是拨过的值。不给参数 = 只读，并报出每个开关的来源（`runtime` 拨过 / `config` 跟 yml / `default` 缺省 true）。旧版这三个是**启动期决策**（`if (config.xxxEnabled !== false)` 在 `apply()` 里只判一次）⇒ 关掉等于工具不存在，想开回必须重启 |
+
 **inbound（无工具面，被动工作）**：
 
 | 行为 | 说明 |
 |------|------|
 | 长轮询 | `getUpdates`（`pollTimeoutMs`），免公网端口/webhook；offset **处理成功才确认**（至少一次语义） |
 | 会话注入 | 主人消息注入主会话；主会话正在跑任务时走 **steer**——在下一个决策点实时插入，不用等整轮结束 |
-| 等待期排队 | 会话不可用（重启窗口 / agent 未激活）期间消息入重试队列，每 2s 重试直至成功或超 `retryMaxMs`——**不再直接丢弃** |
+| **会话钉住**（2026-11-15） | 钉住**第一次注入成功**的会话（落盘 `telegram-session.json`），**之后不跟着「最近活跃」漂移**。旧行为按「谁最近说话就发给谁」解析目标 ⇒ 主人同时在 GUI 与 Telegram 说话时，电报消息会被注入到那个 GUI 会话（实测同一句话 12:27 进 A 会话、15:12 进 B 会话）。`/session` 看、`/unpin` 换 |
+| 等待期排队 | 会话不可用（重启窗口 / agent 未激活）期间消息入重试队列，每 2s 重试直至成功或超 `retryMaxMs`——**不再直接丢弃**。**入队前按 `chatId + text` 去重**（2026-11-15）：主人重发同一条时，队列里那条旧的与新投递成功的会各送一次，导致同一句话出现两遍 |
 | 直播 | 工具调用的叙述与工具名实时推送（清洗 Markdown 符号防星号外露） |
 | typing | 处理期间持续显示「正在输入…」 |
 | 回复回传 | `pending` 持久化——哨兵重启后首个回复自动回传 |
-| 命令 | `/status` 状态 · `/ping` 心跳 · `/help`（与 `/start` 同义）用法 · `/sessions` 会话列表 · `/context` 上下文压力 · `/content [n]` 最近消息 · `/cancel` 取消当前提问 |
+| 命令 | `/status` 状态 · `/ping` 心跳 · `/help`（与 `/start` 同义）用法 · `/sessions` 会话列表 · `/context` 上下文压力 · `/content [n]` 最近消息 · `/cancel` 取消当前提问 · **`/switch`** 三个开关状态 · **`/mute`** 静音（不再主动推送，对话照常）· **`/unmute`** 恢复推送 · **`/on`** 全开 · **`/session`** 当前钉住的会话 · **`/unpin`** 解除钉住（下条消息重新解析） |
 | **入站文件** | 主人发来的 `document` / `photo` / `voice` / `audio` / `video` / `animation` / `video_note` / `sticker` **一律落盘并把路径注入会话**（见下节），不再无声消失 |
 
 **入站文件（2026-11-02 · 双向传递的「收」这一半）**：
