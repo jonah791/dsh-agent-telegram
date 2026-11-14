@@ -33,6 +33,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { decideColdAlertPush, type ColdStartAlertPayload } from './cold-alert.ts'
 import { decidePollAlert, decidePollRecovery } from './poll-alert.ts'
+import { resolveTargetSession, type SessionActivity } from './session-target.ts'
 import { measureImLength } from './im-length.ts'
 import { markdownToTelegramHtml, smartChunks, stripMarkdown } from './format.ts'
 import {
@@ -830,54 +831,88 @@ export function apply(ctx: Context, config: Config): void {
   //   今天 GUI 切到新会话后失效。
   //   新实现：只认 source.kind==='user' 的真实 GUI 用户消息（telegram 注入是 plugin 源，
   //   不参与判定），实时从 session/event 监听更新 lastUserPromptAt，选择最新者。
-  let lastUserPromptAt = 0
-  let lastUserSessionId: string | null = null
+  // 顶层会话 × 最后一条真人消息时间（2026-11-15 重写）。
+  // 旧监听有两个缺口：① 没有 `delegationDepth` 过滤 ⇒ 分身会话里由委派产生的 user/message
+  // 会被记成「主人刚说话」，把目标抢进分身；② 只记**最近那一条**（全局单值），解析时无法
+  // 比较「钉住的会话 vs 别的会话谁更新」——这正是无法动态跟随的根因。
+  const userActivity = new Map<string, number>()
+
+  function sessionDepth(session: unknown): number {
+    const h = (session as { header?: { delegationDepth?: number } }).header
+    return typeof h?.delegationDepth === 'number' ? h.delegationDepth : 0
+  }
 
   ctx.on('session/event', (session, event) => {
+    if (sessionDepth(session) !== 0) return // 只有顶层会话能当目标
     const ev = event as { type?: string; data?: { source?: { kind?: string } } }
-    if (ev.type === 'user/message' && ev.data?.source?.kind === 'user') {
-      const t = (event as { time?: number }).time ?? Date.now()
-      if (t >= lastUserPromptAt) {
-        lastUserPromptAt = t
-        lastUserSessionId = session.id
-      }
-    }
+    if (ev.type !== 'user/message' || ev.data?.source?.kind !== 'user') return
+    const t = (event as { time?: number }).time ?? Date.now()
+    if (t > (userActivity.get(session.id) ?? 0)) userActivity.set(session.id, t)
   })
 
-  function resolveTargetSessionId(): string | null {
-    // ① 显式 mainSessionId（config 直配，如主人想钉死某会话）
-    if (config.mainSessionId !== undefined) return config.mainSessionId
-    // ①-a 钉住的会话（2026-11-15）：**优先于「最近活跃」，不漂移**。
-    //      旧的 ②③ 是「谁最近说话就发给谁」⇒ GUI 与 Telegram 同时用时消息会串到 GUI 会话。
-    //      这里失效（重启/关闭）才继续往下解析，成功后由 tryDeliver 重新钉住。
-    if (pinnedSessionId !== null) {
-      if (ctx.agents.get(pinnedSessionId as never) !== undefined) return pinnedSessionId
-      tgLog('warn', '钉住的会话不可用，重新解析', 'pinned=' + pinnedSessionId)
-      pinnedSessionId = null
+  /** 内存索引里没有该会话时，扫一次它自己的历史取最后一条真人消息时间（扫过即缓存，之后靠监听增量） */
+  function scanLastRealUserMessage(session: { snapshotEvents(): readonly unknown[] }): number {
+    const events = sessionEvents(session)
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i] as { type?: string; data?: { source?: { kind?: string } }; time?: number }
+      if (ev === undefined || ev.type !== 'user/message') continue
+      if (ev.data?.source?.kind !== 'user') continue
+      return ev.time ?? 0
     }
-    // ② 实时监听到的真实用户会话（本进程内最新）
-    if (lastUserSessionId !== null && lastUserPromptAt > 0) {
-      const agentLive = ctx.agents.get(lastUserSessionId as never)
-      if (agentLive !== undefined) return lastUserSessionId
-    }
-    // ③ 兜底：扫全部顶层会话，找最后一条 source.kind==='user' 消息所在会话
-    let best: { id: string; time: number } | null = null
+    return 0
+  }
+
+  /** 顶层会话 × 最后一条真人消息时间。索引缺哪个就扫哪个。 */
+  function collectActivities(): SessionActivity[] {
+    const out: SessionActivity[] = []
     for (const s of ctx.sessions.list()) {
-      if ((s.header?.delegationDepth ?? 0) !== 0) continue
-      const events = sessionEvents(s)
-      for (let i = events.length - 1; i >= 0; i--) {
-        const ev = events[i] as { type?: string; data?: { source?: { kind?: string } }; time?: number }
-        if (ev.type !== 'user/message') continue
-        if (ev.data?.source?.kind !== 'user') continue
-        const t = ev.time ?? 0
-        if (best === null || t > best.time) best = { id: s.id, time: t }
-        break // 每个会话只看最后一条真实用户消息
+      if (sessionDepth(s) !== 0) continue
+      let at = userActivity.get(s.id)
+      if (at === undefined) {
+        at = scanLastRealUserMessage(s)
+        userActivity.set(s.id, at)
       }
+      out.push({ id: s.id, delegationDepth: 0, lastUserMessageAt: at })
     }
-    if (best !== null) {
-      lastUserSessionId = best.id
-      lastUserPromptAt = best.time
-      return best.id
+    return out
+  }
+
+  /** 上次解析的依据（进日志与 /session，让「为什么投到这里」可核） */
+  let lastResolveReason: string = '（未解析）'
+
+  /** 本地时钟短格式：MM-DD HH:mm（读数要能直接对照主人的时间感，不用 UTC） */
+  function fmtClock(ms: number): string {
+    if (ms <= 0) return '无'
+    const d = new Date(ms)
+    const p = (n: number): string => String(n).padStart(2, '0')
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+  }
+
+  function agentLive(id: string | null): boolean {
+    return id !== null && ctx.agents.get(id as never) !== undefined
+  }
+
+  function resolveTargetSessionId(): string | null {
+    // 判定规则的真源是 ./session-target.ts（纯函数、12 条测试）。这里只做三件事：
+    // 取数 → 判活 → 改钉，**不在这份文件里重写规则**。
+    const r = resolveTargetSession({ mainSessionId: config.mainSessionId, pinnedSessionId, activities: collectActivities() })
+    lastResolveReason = r.reason
+    if (r.sessionId !== null) {
+      if (agentLive(r.sessionId)) {
+        // 动态跟随：「钉住」只是锚点，不是锁——解析出更新的会话就改钉（主人 2026-11-15 要求）。
+        if (r.repin !== null && r.repin !== pinnedSessionId) {
+          tgLog('info', '目标会话跟随', 'from=' + (pinnedSessionId ?? '（无）') + ' to=' + r.repin + ' 因=' + r.reason)
+          pinSession(r.repin)
+        }
+        lastGoodSessionId = r.sessionId
+        return r.sessionId
+      }
+      tgLog('warn', '解析出的会话无活跃 agent', 'session=' + r.sessionId + ' 因=' + r.reason)
+      // 新目标不可用时，钉住的那个只要还活着就先用它——别为了「最新」把能用的丢掉
+      if (pinnedSessionId !== null && pinnedSessionId !== r.sessionId && agentLive(pinnedSessionId)) {
+        tgLog('info', '回退到钉住的会话', 'pinned=' + pinnedSessionId)
+        return pinnedSessionId
+      }
     }
     // ④ 最后的兜底：无任何真实用户消息时回退旧缓存
     if (lastGoodSessionId !== null) {
@@ -1011,9 +1046,10 @@ export function apply(ctx: Context, config: Config): void {
       const target = resolveTargetSessionId()
       const agent = target !== null ? ctx.agents.get(target as never) : undefined
       void sendText(chatId,
-        '钉住的会话: ' + (pinnedSessionId ?? '（未钉住，跟着最近活跃漂）')
+        '钉住会话: ' + (pinnedSessionId ?? '（未钉住）')
         + '\n当前目标: ' + (target ?? '（无）') + (agent !== undefined ? '（可用）' : '（不可用）')
-        + '\n换会话: 发 /unpin 后下一条消息会重新解析')
+        + '\n依据: ' + lastResolveReason
+        + '\n规则: 跟随最新真人消息的顶层会话；分身不做目标；时间相同不动')
       return
     }
     if (trimmed === '/unpin') {
@@ -1023,11 +1059,18 @@ export function apply(ctx: Context, config: Config): void {
       return
     }
     if (trimmed === '/sessions') {
-      const lines = ctx.sessions.list().map((s) => {
-        const dep = s.header?.delegationDepth ?? 0
-        return (dep === 0 ? '*' : ' ') + s.id + ' ev=' + sessionEvents(s).length
-      })
-      void sendText(chatId, '会话列表 (' + lines.length + '，*主会话):\n' + (lines.join('\n') || '（空）'))
+      // 2026-11-15：按「最后一条真人消息」排序 —— 目标就是第一行，可核可对照。
+      const target = resolveTargetSessionId()
+      const acts = collectActivities().slice().sort((a, b) => b.lastUserMessageAt - a.lastUserMessageAt)
+      const all = ctx.sessions.list()
+      const sub = all.filter((s) => sessionDepth(s) !== 0).length
+      const lines = acts.slice(0, 12).map((a) =>
+        (a.id === target ? '→' : a.id === pinnedSessionId ? '钉' : '·') + ' ' + a.id
+        + ' 真人消息=' + fmtClock(a.lastUserMessageAt))
+      void sendText(chatId,
+        '顶层候选 ' + acts.length + ' 个（总会话 ' + all.length + '，其中分身 ' + sub + ' 个不做目标）:\n'
+        + (lines.join('\n') || '（空）')
+        + '\n→ 当前目标 · 钉 已钉住')
       return
     }
     if (trimmed === '/context') {
@@ -1286,7 +1329,7 @@ export function apply(ctx: Context, config: Config): void {
       '\nowner chat: ' + String(ownerChatId ?? '未绑定') +
       '\npoll offset: ' + offset + (pending !== null ? ' | pending 回复中' : '') +
       '\noutbox 待发: ' + outbox.length +
-      '\n钉住会话: ' + (pinnedSessionId ?? '（未钉住，跟着最近活跃漂）') +
+      '\n钉住会话: ' + (pinnedSessionId ?? '（未钉住）') + ' · 依据 ' + lastResolveReason +
       '\n开关: inbound ' + (sw.inbound ? '开' : '关')
         + ' · outbound ' + (sw.outbound ? '开' : '关')
         + ' · ask ' + (sw.ask ? '开' : '关') +
