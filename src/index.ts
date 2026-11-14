@@ -34,6 +34,7 @@ import { basename, join } from 'node:path'
 import { decideColdAlertPush, type ColdStartAlertPayload } from './cold-alert.ts'
 import { decidePollAlert, decidePollRecovery } from './poll-alert.ts'
 import { measureImLength } from './im-length.ts'
+import { markdownToTelegramHtml, smartChunks, stripMarkdown } from './format.ts'
 import {
   diffSwitch, readSwitchOverride, resolveSwitch, switchPath,
   type SwitchOverride, type SwitchSource, type SwitchState,
@@ -248,44 +249,13 @@ function tgLog(level: 'info' | 'warn' | 'error', event: string, detail?: string)
 // ════════════════════════ Markdown 处理（inbound/outbound 共用） ════════════════════════
 
 /** 直播消息清洗：移除 Markdown 符号（粗体/斜体/代码/链接 → 纯文本内容） */
-function stripMarkdown(text: string): string {
-  return text
-    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
-    .replace(/\*([^*\n]+)\*/g, '$1')
-    .replace(/`([^`\n]+)`/g, '$1')
-    .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, '$1')
-    .replace(/[_*\`~]/g, '')
-}
-
-/** 智能分片：切片终点避开未闭合的 Markdown 符号（* _ \`） */
-function smartChunks(text: string, limit: number): string[] {
-  const chunks: string[] = []
-  let rest = text
-  while (rest.length > limit) {
-    let cut = limit
-    const m = rest.slice(cut).match(/^[*_\`]+/)
-    if (m) cut -= m[0].length
-    if (cut <= 0) cut = limit
-    chunks.push(rest.slice(0, cut))
-    rest = rest.slice(cut)
-  }
-  chunks.push(rest)
-  return chunks
-}
-
-/** MarkdownV2 智能转义（Telegram 方言：不支持 # 标题 / - 列表 / > 引用） */
-function toMarkdownV2(text: string): string {
-  const placeholders: string[] = []
-  const protect = (m: string): string => { placeholders.push(m); return '§§' + String(placeholders.length - 1) + '§§' }
-  const escapeContent = (s: string): string => s.replace(/([-_\[\]()~\`>#+\-=|{}.!\\])/g, '\\$1')
-  text = text.replace(/```[^\n]*\n[\s\S]*?\```/g, protect)
-  text = text.replace(/`[^`\n]+`/g, protect)
-  text = text.replace(/\[([^\]\n]+)\]\(([^)\n]+)\)/g, (m: string, p1: string, p2: string) => protect('[' + escapeContent(p1) + '](' + escapeContent(p2) + ')'))
-  text = text.replace(/\*\*([^*\n]+)\*\*/g, (m: string, p1: string) => protect('*' + escapeContent(p1) + '*'))
-  text = text.replace(/\*([^*\n]+)\*/g, (m: string, p1: string) => protect('_' + escapeContent(p1) + '_'))
-  text = text.replace(/([_*\[\]()~\`>#+\-=|{}.!\\])/g, '\\$1')
-  return text.replace(/§§(\d+)§§/g, (m: string, i: string) => placeholders[Number(i)] ?? m)
-}
+// 消息格式化与分片已抽到 ./format.ts（2026-11-15 按官方 Bot API 文档重写）：
+// 那里做 Markdown 子集 → Telegram **HTML** 的确定性转换（只需转义 & < > 三个字符），
+// 以及按语义边界分片（段落 > 行 > 句末 > 空格 > 硬切，且代码块围栏必须配对）。
+//
+// 旧实现用 MarkdownV2 —— 要转义 `_ * [ ] ( ) ~ ` > # + - = | { } . !` 等 21 个字符，
+// 连句末的 `.` `!` 都要转，一个漏转就整条 400 → 触发「降级纯文本」丢格式。
+// 那个降级补丁不是修复，是绕自己挖的坑；换成 HTML 之后它退化成保底路径。
 
 /** 消息文本提取：只取 text 块（reasoning/tool-call 等非文本块不输出） */
 function summarizeBlocks(message: Message | undefined): string {
@@ -472,26 +442,92 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
-  async function sendText(chatId: number, text: string, plain = false, retry = false): Promise<number | null> {
+  /**
+   * 发送文本。参数按官方 `sendMessage` 参数表补齐（2026-11-15）：
+   *   · `link_preview_options.is_disabled` —— **默认关链接预览**：
+   *     长 URL 的预览会占掉大半屏并把正文挤走，聊天里只需要看得见地址本身
+   *   · `disable_notification` —— 静默发送（夜间/低打扰场景由 `opts.silent` 指定）
+   *
+   * 格式走 **HTML**（官方只要求转义 `& < >`），失败才降级纯文本。
+   * 降级路径现在只是保底：旧版用 MarkdownV2 要转义 21 个字符，经常踩到。
+   */
+  async function sendText(
+    chatId: number,
+    text: string,
+    plain = false,
+    retry = false,
+    opts: { silent?: boolean } = {},
+  ): Promise<number | null> {
     if (text.length === 0) return null
     const limit = Math.min(4096, config.maxReplyChars ?? 3800)
     const chunks = plain ? [text] : smartChunks(text, limit)
     let firstId: number | null = null
     for (const chunk of chunks) {
+      const base: Record<string, unknown> = {
+        chat_id: chatId,
+        link_preview_options: { is_disabled: true },
+      }
+      if (opts.silent === true) base.disable_notification = true
+
       if (plain) {
-        const r = await apiCall<{ message_id: number }>('sendMessage', { chat_id: chatId, text: chunk }, { retry })
+        const r = await apiCall<{ message_id: number }>('sendMessage', { ...base, text: chunk }, { retry })
         if (r === null) return null
         firstId = r.message_id
         continue
       }
       let r = await apiCall<{ message_id: number }>('sendMessage', {
-        chat_id: chatId, text: toMarkdownV2(chunk), parse_mode: 'MarkdownV2',
+        ...base, text: markdownToTelegramHtml(chunk), parse_mode: 'HTML',
       }, { retry })
-      if (r === null) r = await apiCall<{ message_id: number }>('sendMessage', { chat_id: chatId, text: stripMarkdown(chunk) }, { retry })
+      if (r === null) {
+        tgLog('warn', 'HTML 发送失败，降级纯文本', 'len=' + String(chunk.length))
+        r = await apiCall<{ message_id: number }>('sendMessage', { ...base, text: stripMarkdown(chunk) }, { retry })
+      }
       if (r === null) return null
       firstId = r.message_id
     }
     return firstId
+  }
+
+  /**
+   * 编辑一条已发出的消息（官方 `editMessageText`，2026-11-15 新增）。
+   *
+   * 为什么这是「控制」的核心：进度/状态类信息应该**更新同一条**，
+   * 而不是每步发一条新的把聊天刷满。旧版没有这个能力，只能靠「少发」省事。
+   *
+   * 官方约束（照文档，逐条处理）：
+   *   · 只能编辑**本 bot 自己发的**消息
+   *   · `message is not modified` = 内容与原来一致 ⇒ **当成成功**（幂等），不是故障
+   *   · 超过 48 小时的消息不能再编辑 ⇒ 报「找不到」
+   *   · 正文上限 4096 —— **edit 不分片**（一条消息就是一条），超了截断并明示，
+   *     不能偷偷改发一条新的（那会把「编辑」变成「新发」，与工具意图相反）
+   */
+  async function editMessage(
+    chatId: number,
+    messageId: number,
+    text: string,
+    plain = false,
+  ): Promise<{ ok: boolean; notModified?: boolean; error?: string }> {
+    if (text.length === 0) return { ok: false, error: '正文为空' }
+    const limit = Math.min(4096, config.maxReplyChars ?? 3800)
+    let body = text
+    if (body.length > limit) body = body.slice(0, limit - 20) + '\n…（超出上限已截断）'
+    const base: Record<string, unknown> = {
+      chat_id: chatId,
+      message_id: messageId,
+      link_preview_options: { is_disabled: true },
+    }
+    const params = plain
+      ? { ...base, text: body }
+      : { ...base, text: markdownToTelegramHtml(body), parse_mode: 'HTML' }
+    lastApiFailure = '' // 清掉上一次的残留，否则「未变」会被误读成上一次的错误
+    const r = await apiCall<unknown>('editMessageText', params, { retry: true })
+    if (r !== null) return { ok: true }
+    const why = lastApiFailure
+    if (why.includes('message is not modified')) return { ok: true, notModified: true }
+    if (why.includes('message to edit not found') || why.includes('message can\'t be edited')) {
+      return { ok: false, error: '不能编辑这条消息（可能已被删除，或超过 48 小时）' }
+    }
+    return { ok: false, error: why || '编辑失败（原因未记录）' }
   }
 
   // ════════════════════════ 文件传输（outbound） ════════════════════════
@@ -1335,9 +1371,19 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
-  async function push(chatId: number, text: string, plain: boolean): Promise<{ ok: boolean; messageId?: number; queued: boolean; error?: string }> {
+  /**
+   * 发送并保底：即时失败就进 outbox。
+   * `silent` 只作用于**这一次即时发送**；outbox 重发时不静默——
+   * 重发是因为上一次没送达，那时主人可能正在等，静默反而不对。
+   */
+  async function push(
+    chatId: number,
+    text: string,
+    plain: boolean,
+    silent = false,
+  ): Promise<{ ok: boolean; messageId?: number; queued: boolean; error?: string }> {
     if (text.length === 0) return { ok: true, queued: false }
-    const r = await sendText(chatId, text, plain, true)
+    const r = await sendText(chatId, text, plain, true, { silent })
     if (r !== null) return { ok: true, messageId: r, queued: false }
     enqueue(chatId, text, plain)
     return { ok: false, queued: true, error: '即时发送失败，已入 outbox 保底重发' }
@@ -1351,14 +1397,18 @@ export function apply(ctx: Context, config: Config): void {
     ctx.tools.register(defineTool({
       name: 'telegram_send',
       deferLoading: true,
-      description: '主动发送一条 Telegram 消息给主人（可靠 outbound：429 退避/重试/失败入 outbox 防丢失/4096 分片/MarkdownV2 自动降级）。plain=true 走纯文本（直播/进度播报推荐）；plain=false 走 MarkdownV2 渲染。'
+      description: '主动发送一条 Telegram 消息给主人（可靠 outbound：429 退避重试 / 失败入 outbox 防丢失 / 4096 按语义分片 / **HTML 渲染**）。'
+        + 'plain=true 走纯文本（直播与进度播报推荐）；plain=false 把 Markdown 转 **HTML**（官方只要求转义 & < >，比旧版 MarkdownV2 的 21 个转义字符稳得多）。'
+        + '默认**关闭链接预览**（长 URL 的预览会挤掉正文）；`silent=true` 静默发送不响铃。'
+        + '进度类信息请用 `telegram_edit` 更新同一条，不要反复调用本工具刷屏。'
         + '★ **IM 信道约束**（文章《Super-agent 设计探索》§4.2 M2：「低打扰、只问直接问题、给简短结论、单次回复不超过 100 词」）：'
         + 'Telegram 是低带宽信道，单次回复建议 **≤100 词（约 150 汉字）**——只给结论与直接问题，细节移进文件或文档。'
         + '返回里的 `imEstWords` / `overLimit` / `hint` 报出本条的实际长度；**超限不阻止发送**（截断会破坏信息），但会提醒拆条。',
       parameters: {
-        text: { type: 'string', description: '消息正文（可含 Markdown；>4096 自动分片）', required: true },
-        plain: { type: 'boolean', description: 'true=纯文本直发（推荐直播用）；缺省 false=MarkdownV2 渲染' },
+        text: { type: 'string', description: '消息正文（可含 Markdown；>4096 按语义自动分片）', required: true },
+        plain: { type: 'boolean', description: 'true=纯文本直发（推荐直播用）；缺省 false=Markdown 转 HTML 渲染' },
         chat_id: { type: 'number', description: '目标 chat id（缺省=owner 白名单）' },
+        silent: { type: 'boolean', description: 'true=静默发送不响铃（夜间与低打扰场景）；缺省 false 正常通知' },
       },
       output: {
         schema: {
@@ -1385,7 +1435,7 @@ export function apply(ctx: Context, config: Config): void {
             + (typeof v.hint === 'string' && v.hint !== '' ? '\n' + v.hint : ''),
         }],
       },
-      async execute(args: { text: string; plain?: boolean; chat_id?: number }) {
+      async execute(args: { text: string; plain?: boolean; chat_id?: number; silent?: boolean }) {
         if (!sw.outbound) {
           return { ok: false, error: 'outbound 已关闭：telegram_switch(outbound:true) 可立即打开（无需重启）' }
         }
@@ -1399,8 +1449,9 @@ export function apply(ctx: Context, config: Config): void {
         if (im.overLimit) {
           logger.info('send 超 IM 建议长度 chat=' + chatId + ' estWords=' + im.estWords + ' chars=' + im.chars)
         }
-        logger.info('send ' + (plain ? 'plain' : 'mdv2') + ' chat=' + chatId + ' len=' + args.text.length)
-        const r = await push(chatId, args.text, plain)
+        logger.info('send ' + (plain ? 'plain' : 'html') + ' chat=' + chatId + ' len=' + args.text.length
+          + (args.silent === true ? ' silent' : ''))
+        const r = await push(chatId, args.text, plain, args.silent === true)
         return { ...r, imChars: im.chars, imEstWords: im.estWords, overLimit: im.overLimit, hint: im.hint }
       },
     }))
@@ -1445,6 +1496,54 @@ export function apply(ctx: Context, config: Config): void {
       },
     }))
   }
+
+  // ════════════════════════ telegram_edit：编辑已发消息（2026-11-15） ════════════════════════
+  // 「控制发过来的信息」的另一半：不只能决定**发什么**，还能决定**改哪条**。
+  // 进度/状态类信息应该更新同一条消息，而不是每步发新的刷屏。
+  ctx.tools.register(defineTool({
+    name: 'telegram_edit',
+    deferLoading: true,
+    description: '编辑一条**本插件已发出**的 Telegram 消息（官方 editMessageText）。'
+      + '用途：进度/状态类信息**更新同一条**，而不是每步发新的把聊天刷满——这是「控制发出去的信息」的关键能力。'
+      + '需要 `message_id`（`telegram_send` 的返回里有 `messageId`）。'
+      + '内容与原来完全一致时视为成功（返回 `notModified: true`，幂等）；超过 48 小时的消息不能编辑；'
+      + '正文超 4096 会**截断并明示**（edit 不像 send 那样分片——一条消息就是一条）。',
+    parameters: {
+      message_id: { type: 'number', description: '要编辑的消息 id（telegram_send 返回的 messageId）', required: true },
+      text: { type: 'string', description: '新的正文（可含 Markdown；>4096 截断）', required: true },
+      plain: { type: 'boolean', description: 'true=纯文本直发；缺省 false=按 Markdown 转 HTML 渲染' },
+      chat_id: { type: 'number', description: '目标 chat id（缺省=owner 白名单）' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false, properties: {
+          ok: { type: 'boolean', required: true },
+          messageId: { type: 'number' },
+          notModified: { type: 'boolean' },
+          error: { type: 'string' },
+        },
+      },
+      render: (_a: unknown, v: any) => [{
+        type: 'text',
+        text: v.ok
+          ? (v.notModified === true
+            ? '内容未变，已是最新（幂等成功，不是失败）'
+            : '已编辑 (msg ' + String(v.messageId ?? '') + ')')
+          : '编辑失败：' + String(v.error ?? '未知'),
+      }],
+    },
+    async execute(args: { message_id: number; text: string; plain?: boolean; chat_id?: number }) {
+      if (!sw.outbound) {
+        return { ok: false, error: 'outbound 已关闭：telegram_switch(outbound:true) 可立即打开（无需重启）' }
+      }
+      if (ownerChatId === null) {
+        return { ok: false, error: 'owner 未绑定：请在配置 ownerChatId 或先发一条消息完成绑定' }
+      }
+      const chatId = args.chat_id ?? ownerChatId
+      const r = await editMessage(chatId, args.message_id, args.text, args.plain ?? false)
+      return { ...r, messageId: args.message_id }
+    },
+  }))
 
   // ════════════════════════ telegram_switch：运行时开关（2026-11-15） ════════════════════════
   // 主人原话「能通信但没有开关」—— 三个开关原来是启动期决策，改一次要重启 web。
