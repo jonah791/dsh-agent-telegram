@@ -837,13 +837,17 @@ export function apply(ctx: Context, config: Config): void {
   // 比较「钉住的会话 vs 别的会话谁更新」——这正是无法动态跟随的根因。
   const userActivity = new Map<string, number>()
 
-  function sessionDepth(session: unknown): number {
-    const h = (session as { header?: { delegationDepth?: number } }).header
-    return typeof h?.delegationDepth === 'number' ? h.delegationDepth : 0
+  // 与官方 workspace-changes 插件同一判据：`origin === 'subagent' || delegationDepth > 0`
+  // 都不是顶层会话。只判深度也能覆盖现实情况（委派会话必带 depth ≥ 1），但两处判据保持一致，
+  // 免得将来出现「origin 是 subagent 却 depth 0」的会话时静默漏过。
+  function isTopLevelSession(session: unknown): boolean {
+    const h = (session as { header?: { delegationDepth?: number; origin?: string } }).header
+    if (h?.origin === 'subagent') return false
+    return (h?.delegationDepth ?? 0) === 0
   }
 
   ctx.on('session/event', (session, event) => {
-    if (sessionDepth(session) !== 0) return // 只有顶层会话能当目标
+    if (!isTopLevelSession(session)) return // 只有顶层会话能当目标
     const ev = event as { type?: string; data?: { source?: { kind?: string } } }
     if (ev.type !== 'user/message' || ev.data?.source?.kind !== 'user') return
     const t = (event as { time?: number }).time ?? Date.now()
@@ -866,7 +870,7 @@ export function apply(ctx: Context, config: Config): void {
   function collectActivities(): SessionActivity[] {
     const out: SessionActivity[] = []
     for (const s of ctx.sessions.list()) {
-      if (sessionDepth(s) !== 0) continue
+      if (!isTopLevelSession(s)) continue
       let at = userActivity.get(s.id)
       if (at === undefined) {
         at = scanLastRealUserMessage(s)
@@ -1063,7 +1067,7 @@ export function apply(ctx: Context, config: Config): void {
       const target = resolveTargetSessionId()
       const acts = collectActivities().slice().sort((a, b) => b.lastUserMessageAt - a.lastUserMessageAt)
       const all = ctx.sessions.list()
-      const sub = all.filter((s) => sessionDepth(s) !== 0).length
+      const sub = all.filter((s) => !isTopLevelSession(s)).length
       const lines = acts.slice(0, 12).map((a) =>
         (a.id === target ? '→' : a.id === pinnedSessionId ? '钉' : '·') + ' ' + a.id
         + ' 真人消息=' + fmtClock(a.lastUserMessageAt))
