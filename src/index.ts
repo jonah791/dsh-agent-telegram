@@ -866,10 +866,27 @@ export function apply(ctx: Context, config: Config): void {
     return 0
   }
 
+  /** 这里只需要「有 id、能读历史」这两件事，其余字段与本插件无关（避免绑死宿主类型）。 */
+  interface SessionLike {
+    id: string
+    snapshotEvents(): readonly unknown[]
+  }
+
   /** 顶层会话 × 最后一条真人消息时间。索引缺哪个就扫哪个。 */
   function collectActivities(): SessionActivity[] {
+    // 读会话目录可能抛（未装载 / 正在关闭 / 存储层异常）。旧实现只在兜底路径读它，
+    // 现在**每次解析**都读 ⇒ 一旦抛出去会顺着 handleUpdate → pollOnce 冒泡，
+    // 而 Telegram 的 offset 那时已经前进过 ⇒ 主人那条消息静默丢失。
+    // 失败就退成空池，让解析落回 ④⑤⑥ 兜底，并留一条日志（不静默）。
+    let list: readonly SessionLike[]
+    try {
+      list = ctx.sessions.list()
+    } catch (e) {
+      tgLog('warn', '读会话列表失败，本次解析退化为兜底路径', String(e))
+      return []
+    }
     const out: SessionActivity[] = []
-    for (const s of ctx.sessions.list()) {
+    for (const s of list) {
       if (!isTopLevelSession(s)) continue
       let at = userActivity.get(s.id)
       if (at === undefined) {
