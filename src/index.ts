@@ -1467,12 +1467,16 @@ export function apply(ctx: Context, config: Config): void {
         + '进度类信息请用 `telegram_edit` 更新同一条，不要反复调用本工具刷屏。'
         + '★ **IM 信道约束**（文章《Super-agent 设计探索》§4.2 M2：「低打扰、只问直接问题、给简短结论、单次回复不超过 100 词」）：'
         + 'Telegram 是低带宽信道，单次回复建议 **≤100 词（约 150 汉字）**——只给结论与直接问题，细节移进文件或文档。'
-        + '返回里的 `imEstWords` / `overLimit` / `hint` 报出本条的实际长度；**超限不阻止发送**（截断会破坏信息），但会提醒拆条。',
+        + '返回里的 `imEstWords` / `overLimit` / `blocked` / `hint` 报出本条的实际长度。'
+        + '**>200 词会被拒绝发送**（`blocked: true`，不写盘、不入 outbox）——那已经不是汇报而是文档，'
+        + '改用文件 / 面板，或用 `telegram_edit` 更新同一条。确需整段发出可传 `forceLength: true`，'
+        + '但先自问一次「这能不能压成三句」。',
       parameters: {
         text: { type: 'string', description: '消息正文（可含 Markdown；>4096 按语义自动分片）', required: true },
         plain: { type: 'boolean', description: 'true=纯文本直发（推荐直播用）；缺省 false=Markdown 转 HTML 渲染' },
         chat_id: { type: 'number', description: '目标 chat id（缺省=owner 白名单）' },
         silent: { type: 'boolean', description: 'true=静默发送不响铃（夜间与低打扰场景）；缺省 false 正常通知' },
+        forceLength: { type: 'boolean', description: 'true=即使超过 200 词硬上限也照发（缺省拒绝）。只在「压短就会丢关键信息」时才用——它不是常规出口' },
       },
       output: {
         schema: {
@@ -1485,21 +1489,25 @@ export function apply(ctx: Context, config: Config): void {
             imChars: { type: 'number' },
             /** 估算词数（CJK ÷ 1.5 + 拉丁词；URL 算 1 词） */
             imEstWords: { type: 'number' },
-            /** 是否超过 IM 建议的 100 词 */
+            /** 是否超过 IM 建议的 100 词（建议拆条，仍照发） */
             overLimit: { type: 'boolean' },
+            /** 是否超过 IM 硬上限的 200 词（与 `ok:false` 同时出现时 = 本条被拒绝，未发送） */
+            blocked: { type: 'boolean' },
             /** 超限时的人话提示；未超限为空串（不加噪音） */
             hint: { type: 'string' },
           },
         },
         render: (_a: unknown, v: any) => [{
           type: 'text',
-          text: (v.ok
-            ? '已发送' + (v.messageId !== undefined ? ' (msg ' + v.messageId + ')' : '')
-            : '发送失败：' + (v.queued ? '已入 outbox 保底' : (v.error ?? '未知')))
-            + (typeof v.hint === 'string' && v.hint !== '' ? '\n' + v.hint : ''),
+          text: (v.ok === false && v.blocked === true
+            ? '未发送（超长闸拦下）：' + (v.error ?? '')
+            : (v.ok
+              ? '已发送' + (v.messageId !== undefined ? ' (msg ' + v.messageId + ')' : '')
+              : '发送失败：' + (v.queued ? '已入 outbox 保底' : (v.error ?? '未知')))
+              + (typeof v.hint === 'string' && v.hint !== '' ? '\n' + v.hint : '')),
         }],
       },
-      async execute(args: { text: string; plain?: boolean; chat_id?: number; silent?: boolean }) {
+      async execute(args: { text: string; plain?: boolean; chat_id?: number; silent?: boolean; forceLength?: boolean }) {
         if (!sw.outbound) {
           return { ok: false, error: 'outbound 已关闭：telegram_switch(outbound:true) 可立即打开（无需重启）' }
         }
@@ -1510,13 +1518,23 @@ export function apply(ctx: Context, config: Config): void {
         const plain = args.plain ?? false
         // IM 信道长度度量（纯函数；只报不改 —— 截断会破坏信息）
         const im = measureImLength(args.text)
+        // 硬上限：拒绝发生在 **push 之前** —— 不写盘、不入 outbox、不留半条。
+        // 这是本条闸的全部意义：判据若放在 push 之后，它判的是历史，不是这一次。
+        if (im.blocked && args.forceLength !== true) {
+          logger.info('send 拒绝（超硬上限）chat=' + chatId + ' estWords=' + im.estWords + ' chars=' + im.chars)
+          return {
+            ok: false, blocked: true, error: im.hint,
+            imChars: im.chars, imEstWords: im.estWords, overLimit: im.overLimit, hint: im.hint,
+          }
+        }
         if (im.overLimit) {
-          logger.info('send 超 IM 建议长度 chat=' + chatId + ' estWords=' + im.estWords + ' chars=' + im.chars)
+          logger.info('send 超 IM 建议长度 chat=' + chatId + ' estWords=' + im.estWords + ' chars=' + im.chars
+            + (im.blocked ? ' forceLength=true 已放行' : ''))
         }
         logger.info('send ' + (plain ? 'plain' : 'html') + ' chat=' + chatId + ' len=' + args.text.length
           + (args.silent === true ? ' silent' : ''))
         const r = await push(chatId, args.text, plain, args.silent === true)
-        return { ...r, imChars: im.chars, imEstWords: im.estWords, overLimit: im.overLimit, hint: im.hint }
+        return { ...r, imChars: im.chars, imEstWords: im.estWords, overLimit: im.overLimit, blocked: im.blocked, hint: im.hint }
       },
     }))
 
