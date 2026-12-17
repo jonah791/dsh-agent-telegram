@@ -19,7 +19,8 @@
  * 持久化（DSH_HOME 下）：telegram-owner.json / telegram-offset.json / telegram.log /
  * telegram-pending.json / telegram-outbox.json / telegram-outbound.log
  *
- * 代理：依赖 watch 守护注入 NODE_USE_ENV_PROXY=1（Node 内置 EnvHttpProxyAgent 走系统代理）。
+ * 代理：显式 proxyUrl > HTTP(S)_PROXY/ALL_PROXY > Windows 系统代理 > direct；
+ *      Telegram 请求走独立 undici ProxyAgent，不依赖 web 进程启动环境。
  */
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -36,6 +37,7 @@ import { decidePollAlert, decidePollRecovery } from './poll-alert.ts'
 import { isRealUserMessage, resolveTargetSession, type SessionActivity } from './session-target.ts'
 import { measureImLength } from './im-length.ts'
 import { markdownToTelegramHtml, smartChunks, stripMarkdown } from './format.ts'
+import { createTelegramHttpClient, proxyLabel, resolveProxy, type ProxyResolution, type TelegramHttpClient } from './proxy.ts'
 import {
   diffSwitch, readSwitchOverride, resolveSwitch, switchPath,
   type SwitchOverride, type SwitchSource, type SwitchState,
@@ -195,6 +197,8 @@ export interface Config {
   coldstartWatchIntervalMs?: number
   /** inbound 连续失败达该次数 → 主动告警主人（走 outbound；缺省 30，0=关闭） */
   pollFailAlertThreshold?: number
+  /** Telegram 出口代理。空=自动探测；direct/none/off=显式直连 */
+  proxyUrl?: string
 }
 export const Config = z.object({
   // botToken 单一来源（2026-09-06）：config 可选（空 → apply 里读 .credentials.yaml refs.TELEGRAM_BOT_TOKEN 兜底）
@@ -216,6 +220,7 @@ export const Config = z.object({
   coldstartAlertPath: z.string().required(false),
   coldstartWatchIntervalMs: z.number().default(60000),
   pollFailAlertThreshold: z.number().default(30),
+  proxyUrl: z.string().default(''),
 })
 
 const API = 'https://api.telegram.org/bot'
@@ -288,6 +293,42 @@ export function apply(ctx: Context, config: Config): void {
   }
   tgLog('info', 'apply (HMR probe)', 'inbound=' + String(config.inboundEnabled) + ' outbound=' + String(config.outboundEnabled))
 
+  // ── HTTP 代理：配置 > 环境 > Windows 系统代理 > 直连 ──
+  let proxyResolution: ProxyResolution = { url: '', source: 'direct' }
+  let proxyConfigError = ''
+  try {
+    proxyResolution = resolveProxy(config.proxyUrl, process.env)
+  } catch (e) {
+    proxyConfigError = String(e)
+    tgLog('error', '代理配置无效', proxyConfigError)
+  }
+  let httpClient: TelegramHttpClient | null = null
+  let httpClientPromise: Promise<TelegramHttpClient> | null = null
+  function getHttpClient(): Promise<TelegramHttpClient> {
+    if (proxyConfigError !== '') return Promise.reject(new Error('代理配置无效：' + proxyConfigError))
+    if (httpClientPromise === null) {
+      httpClientPromise = createTelegramHttpClient(proxyResolution)
+        .then((client) => {
+          httpClient = client
+          tgLog('info', 'HTTP 通道就绪', 'proxy=' + client.label + ' source=' + client.source)
+          return client
+        })
+        .catch((e) => {
+          httpClientPromise = null
+          tgLog('error', 'HTTP 通道初始化失败', String(e))
+          throw e
+        })
+    }
+    return httpClientPromise
+  }
+  ctx.effect(() => () => {
+    httpClientPromise = null
+    const client = httpClient
+    httpClient = null
+    if (client !== null) void client.close()
+  })
+  tgLog('info', '出口解析', 'proxy=' + proxyLabel(proxyResolution.url) + ' source=' + proxyResolution.source)
+
   // ════════ 运行时开关：内存态 + 落盘（2026-11-15） ════════
   // 每次拨动都重算 ⇒ `loop()` 与工具执行处**读实时值**，不再缓存启动期的判断。
   let swOverride = readSwitchOverride(switchFile())
@@ -348,7 +389,8 @@ export function apply(ctx: Context, config: Config): void {
     let lastErr = ''
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        const res = (await fetch(API + config.botToken + '/' + method, {
+        const client = await getHttpClient()
+        const res = (await client.fetch(API + config.botToken + '/' + method, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(params),
@@ -419,7 +461,8 @@ export function apply(ctx: Context, config: Config): void {
     }
     const url = 'https://api.telegram.org/file/bot' + config.botToken + '/' + info.file_path
     try {
-      const res = (await fetch(url, { signal: AbortSignal.timeout(120000) })) as unknown as {
+      const client = await getHttpClient()
+      const res = (await client.fetch(url, { signal: AbortSignal.timeout(120000) })) as unknown as {
         ok: boolean
         status: number
         arrayBuffer(): Promise<ArrayBuffer>
@@ -563,11 +606,12 @@ export function apply(ctx: Context, config: Config): void {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         const buf = readFileSync(filePath)
-        const form = new FormData()
-        form.append(field, new Blob([buf]), filename)
+        const client = await getHttpClient()
+        const form = client.createFormData()
+        form.append(field, client.createBlob(buf), filename)
         form.append('chat_id', String(chatId))
         if (caption) form.append('caption', caption.slice(0, 1024))
-        const res = (await fetch(API + config.botToken + '/' + method, {
+        const res = (await client.fetch(API + config.botToken + '/' + method, {
           method: 'POST',
           body: form,
           signal: AbortSignal.timeout(120000),
@@ -1541,9 +1585,9 @@ export function apply(ctx: Context, config: Config): void {
     ctx.tools.register(defineTool({
       name: 'telegram_status',
       deferLoading: true,
-      description: 'Telegram outbound 通道诊断：owner 绑定、outbox 待发队列、通道健康。发消息前可先查。',
+      description: 'Telegram 通道诊断：owner 绑定、outbox 待发队列、出口代理与收信连续失败数。发消息前可先查。',
       parameters: {},
-      output: { schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true }, ownerBound: { type: 'boolean' }, ownerChatId: { type: 'number' }, outboxPending: { type: 'number' }, botPrefix: { type: 'string' } } }, render: (_a: unknown, v: any) => [{ type: 'text', text: 'owner=' + (v.ownerBound ? String(v.ownerChatId) : '未绑定') + ' outbox=' + v.outboxPending }] },
+      output: { schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true }, ownerBound: { type: 'boolean' }, ownerChatId: { type: 'number' }, outboxPending: { type: 'number' }, botPrefix: { type: 'string' }, proxy: { type: 'string' }, proxySource: { type: 'string' }, inboundFailStreak: { type: 'number' }, lastApiFailure: { type: 'string' } } }, render: (_a: unknown, v: any) => [{ type: 'text', text: 'owner=' + (v.ownerBound ? String(v.ownerChatId) : '未绑定') + ' outbox=' + v.outboxPending + ' · proxy=' + v.proxy + '(' + v.proxySource + ')' + (v.inboundFailStreak > 0 ? ' · 收信失败#=' + v.inboundFailStreak + (v.lastApiFailure ? '：' + v.lastApiFailure : '') : '') }] },
       async execute() {
         return {
           ok: ownerChatId !== null,
@@ -1551,6 +1595,10 @@ export function apply(ctx: Context, config: Config): void {
           ownerChatId: ownerChatId ?? undefined,
           outboxPending: outbox.length,
           botPrefix: config.botToken.slice(0, 8),
+          proxy: proxyLabel(proxyResolution.url),
+          proxySource: proxyResolution.source,
+          inboundFailStreak: pollFailCount,
+          lastApiFailure: lastApiFailure || undefined,
         }
       },
     }))

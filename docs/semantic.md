@@ -2,23 +2,23 @@
 
 > 版本 v0.1 · 2026-09-14 · 作者：爱丽丝 · 状态：**draft**
 > 开发方式：语义文档优先（本份是 2026-09-14 可维护性工程的**补课**文档）
-> 实现落点：`self-plugins/dsh-agent-telegram/src/index.ts`（+ 纯判定 `src/cold-alert.ts`）
+> 实现落点：`self-plugins/dsh-agent-telegram/src/index.ts`（+ 纯判定 `src/cold-alert.ts` / `src/proxy.ts`）
 
 | 项 | 值 |
 |----|----|
 | 能力名 | dsh-agent-telegram（Telegram 一体化：inbound 注入/回传 + outbound 可靠推送 + telegram_ask 远程提问 + coldstart 告警送达） |
 | 主副本路径 | `self-plugins/dsh-agent-telegram/docs/semantic.md`（本文件） |
-| 实现落点 | `src/index.ts`（1165 行单体：轮询 / 目标会话解析 / 回传 / 工具 / outbox / coldstart 告警）、`src/cold-alert.ts`（告警送达判定纯函数） |
-| 版本 | 0.3.1（git head `f21ee48`） |
+| 实现落点 | `src/index.ts`（单体：轮询 / 目标会话解析 / 回传 / 工具 / outbox / coldstart 告警）、`src/cold-alert.ts`（告警送达判定纯函数）、`src/proxy.ts`（出口解析 + Telegram 专用 HTTP 客户端） |
+| 版本 | 0.3.4（2026-12-17 修复出口代理） |
 | 挂载位置 | `.dsh/profiles/web/cordis.patch.yml` **行 117–121** `insert` 块：行 id `agent-agent-telegram`（:118）、name `dsh-agent-telegram`（:119）、config `pollTimeoutMs: 25000`（:121）。**botToken 不在 patch 里**（凭据走 `.credentials.yaml`，防入 git） |
 | 状态 | **draft** |
-| 测试 | `tests/cold-alert.test.mjs`（coldstart 告警判定边界） |
+| 测试 | `tests/cold-alert.test.mjs` + `tests/proxy.test.ts` 等 6 个测试文件（65 例） |
 
 ## 1 · 定位与反定位
 
 **定位**：我（爱丽丝）与主人之间的**远程生命线**。一个 bot 连接、一份 owner 绑定、一份日志，承载四件事：
 ① **inbound**：`getUpdates` 长轮询收主人消息 → 注入主会话（`agent.steer`，运行中可在 step 边界实时干预）→
-把回复回传 Telegram；② **outbound**：`telegram_send` / `telegram_send_file` 主动推送（429 退避、MarkdownV2
+把回复回传 Telegram；② **outbound**：`telegram_send` / `telegram_send_file` 主动推送（429 退避、HTML
 转义 + 降级、4096 分片、失败入 outbox 防丢失）；③ **telegram_ask**：把问题发到主人的电报并挂起等待答案；
 ④ **coldstart 告警送达**：轮询 `life-core/coldstart-alert.json`，把我「不在」的事实推给主人。
 
@@ -161,8 +161,8 @@ Telegram Bot API ←──┤ loop(): DSH_PREFLIGHT_TRIAL? 跳过 : pollOnce(get
 | §5.10 预防性存活 | 告警必须送达成功才记状态（宁重复勿漏报） |
 | §5.15 会话事件契约 | 回复回传/直播读取 `assistant/message` 的 `content` 块（只取 `text`，忽略 reasoning） |
 | dsh-agent-preflight | `DSH_PREFLIGHT_TRIAL=1` 是本插件与预检的**协作契约**（试运行实例不抢 bot） |
-| dsh-agent-watch | `NODE_USE_ENV_PROXY=1` 由守护注入 web 子进程——本插件依赖它在启动时生效（进程内设置无效） |
-| 代理 | Telegram 被墙：靠 env 代理（EnvHttpProxyAgent），patch 里**无代理配置项** |
+| dsh-agent-watch | 无依赖：本插件不再把出口寄托在 web 子进程的 `NODE_USE_ENV_PROXY`/启动环境上 |
+| 代理 | 顺序=`proxyUrl` > `HTTPS_PROXY` > `HTTP_PROXY` > `ALL_PROXY` > Windows 系统代理 > direct；只对 Telegram 请求使用独立 `undici.ProxyAgent`，不改全局 fetch |
 
 ## 7 · 可证伪验收清单
 
@@ -172,7 +172,7 @@ Telegram Bot API ←──┤ loop(): DSH_PREFLIGHT_TRIAL? 跳过 : pollOnce(get
 | A2 | owner 已绑定且绑定持久化 | `.dsh/telegram-owner.json` 存在（63B，mtime 2026-08-16 21:58） | ✓ 已实测 |
 | A3 | 事件链真的在写 | `.dsh/telegram.log` 31,055,796B，mtime 2026-09-14 10:25 | ✓ 已实测 |
 | A4 | coldstart 告警判定边界（未绑定/不存在/mtime 未前进/解析失败） | `node --test tests/cold-alert.test.mjs` | 待验收（未在本轮执行） |
-| A5 | 工具可答：`telegram_status` 返回 ownerBound=true 且 outboxPending 数 | 调 `telegram_status` | 待验收 |
+| A5 | 工具可答：`telegram_status` 返回 ownerBound/outboxPending + 实际出口 `proxy/proxySource` + 收信失败计数 | 调 `telegram_status` | 待验收 |
 | A6 | 非 owner 消息被静默忽略（无任何回发） | 用第二个 chat 发消息 → `telegram.log` 无「注入成功」，Telegram 侧无回复 | 待验收 |
 | A7 | 重启不丢回传目标 | 会话回复期间写哨兵重启 → 首个回复仍回传到 Telegram（pending 恢复） | 待验收 |
 | A8 | 预检试运行实例不轮询 | 试运行期 `.watch-web.log` 无 409 冲突行；`telegram.log` 含「DSH_PREFLIGHT_TRIAL=1 …跳过」 | 待验收 |
@@ -180,7 +180,7 @@ Telegram Bot API ←──┤ loop(): DSH_PREFLIGHT_TRIAL? 跳过 : pollOnce(get
 
 ## 8 · 与实现的关系
 
-- **主实现**：`src/index.ts`（单体）。**纯判定层**：`src/cold-alert.ts`。
+- **主实现**：`src/index.ts`（单体）。**纯判定层**：`src/cold-alert.ts`、`src/proxy.ts`。
 - **同语义副本（I1）**：无。**相邻但不同主**：`dsh-agent-watch/src/alert-transport.ts` 也发 Telegram 告警，但走**独立通道**（守护进程不依赖 web 内的本插件）——两者是「两条生命线」而非副本；语义主副本各自保留。
 - **未实现 / 未验证部分（显式标注）**：
   1. `mainSessionId` 未在 patch 中配置 → 目标会话**全靠**②③⑥回退（`resolveTargetSessionId` 的前两跳之一必然生效）；「⑥ 任取一个 live agent」的兜底后果（可能投给非人用的会话）未被排除——§5.18 的 `isUserSession` 判据在本插件**只用于③**，⑥未过滤。
@@ -189,13 +189,20 @@ Telegram Bot API ←──┤ loop(): DSH_PREFLIGHT_TRIAL? 跳过 : pollOnce(get
 - **生效判据**（改了代码后怎么证明真的生效）：
   1. **产物 vs 进程**：`lib/index.js` mtime 早于 web 进程启动时间（当前 09-13 11:42:39 < 09-14 10:05:47 ✓ live；若重建后 mtime 更新 → 必须重启 web 才生效）。
   2. **落盘物证**：`telegram.log` 出现 `[dsh-agent-telegram] […][info] apply (HMR probe) inbound=true outbound=true` 与 `ready bot=<前8位>…` 行（每次加载必写）。
-  3. **工具可答**：`telegram_status` 返回 `ownerBound/outboxPending/botPrefix`。
+  3. **工具可答**：`telegram_status` 返回 `ownerBound/outboxPending/botPrefix/proxy/proxySource/inboundFailStreak`。
 - **回退**：
   - 组合面：`plugin_stop dsh-agent-telegram`（写 patch `disabled: true` + 预检 + 哨兵重启）——**代价：远程生命线中断**（主人只能从 GUI 联系我）；更轻的降级是 `plugin_configure` 传 `inboundEnabled:false`（只停轮询、保留 outbound 工具）。
   - 代码面：`git revert <commit>`（head `f21ee48`）+ `pnpm build` + 重启 web。
   - 数据面：`telegram-offset.json` 可安全删除（重新从最新 update 开始，**可能重复处理最近一条**）；`telegram-outbox.json` 删除 = 丢弃待发消息（**不可逆**，删前先读它内容）；`telegram-owner.json` 删除 = 下次收到消息时**任何人可重新绑定**（安全敏感，勿随意删）。
 
 ## 9 · 实践修订记录
+
+**2026-12-17 出口修复：getUpdates 连续失败根因是 Node fetch 不读系统代理**
+
+- **症状**：`telegram.log` 自 2026-11-16 起反复 `getUpdates 失败 … TypeError: fetch failed`，2026-12-13 后通常每 60s 一次；同一时刻 `telegram_status` 仍显示 owner 绑定、outbox=0，旧诊断不暴露出口问题。
+- **现场**：当前 web 进程只有 `NODE_USE_ENV_PROXY=1`，无 `HTTP_PROXY/HTTPS_PROXY`；直连 `api.telegram.org` 15s 超时，本机 Clash `http://127.0.0.1:16888` 可通。Windows 系统代理（WinINET `ProxyEnable=1` / `ProxyServer=127.0.0.1:16888`）已设置，但 Node 全局 fetch 不读它。
+- **修法**：新增 `src/proxy.ts`：`proxyUrl` > 环境变量 > Windows 系统代理 > direct，Telegram 请求使用懒加载的 `undici.ProxyAgent`；`telegram_status` 增加出口与收信失败计数。**不是**改全局 fetch，也不要求 web 进程重启时注入代理环境变量。
+- **判据**：`tests/proxy.test.ts` 8 例覆盖优先级/系统代理/非法输入/direct/懒加载；真实 `getMe` 经代理返回 200（bot `@jonah_assistant_bot`，webhook 为空、`pending_update_count=1`）。修复后仍须重启 web 让新 `lib` 进入运行进程，并以 `telegram.log` 的 `getUpdates 收到` 与 `telegram_status.proxySource` 回读生效。
 
 **2026-10-07 收信静默事故：webhook 抢占导致 getUpdates 全灭（安全事件）**
 

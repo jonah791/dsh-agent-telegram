@@ -1,17 +1,17 @@
 <!--
   DSH 插件生态公约声明（plugin-ecosystem-convention · 组合优先/声明清晰/兼容优先）
-  purpose: Telegram 一体化通道——inbound（长轮询 getUpdates 收主人消息 → 注入/steer 主会话，回复回传）+ outbound（telegram_send / telegram_status / telegram_send_file：429 退避、4096 分片、MarkdownV2 降级、失败入 outbox 防丢失）+ telegram_ask（把问题发到主人电报并挂起等回复）+ coldstart 告警送达
+  purpose: Telegram 一体化通道——inbound（长轮询 getUpdates 收主人消息 → 注入/steer 主会话，回复回传）+ outbound（telegram_send / telegram_status / telegram_send_file：429 退避、4096 分片、HTML 转义 + 纯文本降级、失败入 outbox 防丢失）+ telegram_ask（把问题发到主人电报并挂起等回复）+ coldstart 告警送达
   inject: 'agents','sessions','tools'
   tools: telegram_send, telegram_status, telegram_session, telegram_send_file, telegram_ask, telegram_switch, telegram_edit
   runtime: host-only
-  envDeps: **必须**有 Telegram Bot Token（Config `botToken`，或 `DSH_HOME/.credentials.yaml` 的 `refs.TELEGRAM_BOT_TOKEN` 兜底）· 需能访问 api.telegram.org（走代理时依赖 `NODE_USE_ENV_PROXY=1`，由守护进程注入）· owner 白名单需先绑定（配置 `ownerChatId` 或主人先发一条消息）
+  envDeps: **必须**有 Telegram Bot Token（Config `botToken`，或 `DSH_HOME/.credentials.yaml` 的 `refs.TELEGRAM_BOT_TOKEN` 兜底）· 需能访问 api.telegram.org · owner 白名单需先绑定（配置 `ownerChatId` 或主人先发一条消息）· 出口按 `proxyUrl` > 环境变量 > Windows 系统代理 > 直连自动选择
   boundary: 只有 owner 可用（非 owner 消息**静默忽略**）；token/chat id 属凭据，**只进组合 patch 或凭据文件，绝不进源码与 README**；不写记忆库、不访问未知会话
   compat: cordis ^4.0.1 / schemastery ^3.18.1-rc.1 / dsh-tools ^0.1.0-rc.6 / dsh-llm ^0.1.0-rc.6 / dsh-session ^0.1.0-rc.6
 -->
 # dsh-agent-telegram
 
 <p align="center">
-  <a href="https://github.com/jonah791/dsh-agent-telegram"><img src="https://img.shields.io/badge/version-0.3.3-blue" alt="version"></a>
+<a href="https://github.com/jonah791/dsh-agent-telegram"><img src="https://img.shields.io/badge/version-0.3.4-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
   <img src="https://img.shields.io/badge/tests-36%20passed-brightgreen" alt="tests">
@@ -129,6 +129,7 @@ cd self-plugins/dsh-agent-telegram && npm install && npm run build && npm test
 | 项 | 默认 | 说明 |
 |----|------|------|
 | `botToken` | `''`（空则读 `DSH_HOME/.credentials.yaml` 的 `refs.TELEGRAM_BOT_TOKEN`） | Bot（@BotFather 创建）。**单一来源**：优先 config，其次凭据文件——**不要写进 README/源码**。⚠ **轮换 token 后必须重启**：值在 `apply` 时读入内存，改文件不会热生效（2026-10-07 实测：revoke 后进程仍持旧值 → 401） |
+| `proxyUrl` | `''`（自动：`HTTPS_PROXY` > `HTTP_PROXY` > `ALL_PROXY` > Windows 系统代理 > direct） | Telegram 出口代理。可写 `host:port` 或完整 `http(s)://` URL；显式 `direct`/`none`/`off` 关闭自动探测。只影响本插件的 Telegram 请求，不改全局 fetch |
 | `ownerChatId` | 未设 | 主人 chat id（发放白名单）。未设时靠「首条消息自动绑定」，绑定结果落 `telegram-owner.json` |
 | `mainSessionId` | 未设 | 主会话 id（可选；缺省时自动追踪最近真实 GUI 用户消息的会话） |
 | `pollTimeoutMs` | `25000` | 长轮询 getUpdates 超时 |
@@ -169,7 +170,7 @@ tail -20 "$DSH_HOME/telegram.log"; echo ---; tail -5 "$DSH_HOME/telegram-outboun
 # ① 跑的是哪个构建 → 取不到（日志无 build 自报）；用「生效判据」节的 plugin_boot_status / lib mtime 判
 # ② 谁发起 / 投给谁 → 收到消息与投递目标（owner 绑定后唯一）；发送日志含 chat 与长度
 # ③ 断在哪一段    → 事件链即断点：有「收到」无「注入」= 会话注入失败（看是否在排队重试）；有「发送」无「送达」= API 侧失败（看 outbound 日志里的 429/降级）；有「入 outbox」= 已保底，等冲刷
-# ④ 结果质量      → outbox 待发条数（`telegram-status` 也报）+ 是否发生 MarkdownV2 降级（降级 = 格式丢了但内容到了）
+# ④ 结果质量      → outbox 待发条数（`telegram_status` 也报）+ 是否发生 HTML → 纯文本降级（降级 = 格式丢了但内容到了）
 # ⑤ 耗时与预算    → 轮询 `pollTimeoutMs`(25s) / 重试 `maxRetries`(3)×`retryBackoffMs`(1500ms) / 排队上限 `retryMaxMs`(300s) / ask 超时 `askTimeoutMs`(600s) / outbox 冲刷 `flushIntervalMs`(60s)
 ```
 
@@ -185,7 +186,7 @@ tail -20 "$DSH_HOME/telegram.log"; echo ---; tail -5 "$DSH_HOME/telegram-outboun
 
 > 注意：**重新构建 ≠ 生效**——产物 mtime 新只证明「构建过」，进程启动时间晚于产物 mtime 才算「在跑它」。本插件也没有 `hasUnverifiedBuilds()` 类兜底，构建完必须重启 web 才生效。
 >
-> **网络维度的判据**：进程内改代理/凭据不会生效——`NODE_USE_ENV_PROXY=1` 必须在**进程启动时**注入（由守护进程负责）。所以「改了代理配置但还连不上」通常不是代码问题，而是**进程没重启**。
+> **网络维度的判据**：Telegram 请求由本插件选择出口（`proxyUrl` > 环境变量 > Windows 系统代理 > direct），用独立 `undici.ProxyAgent` 发出，**不依赖 `NODE_USE_ENV_PROXY` 或 web 进程启动环境**。改 `proxyUrl` 仍需插件重载/重启后生效；日志里的 `出口解析 proxy=… source=…` 是本次实际选择，`telegram_status` 也回报同一读数。
 
 **回退**（三档）：
 
@@ -196,18 +197,23 @@ tail -20 "$DSH_HOME/telegram.log"; echo ---; tail -5 "$DSH_HOME/telegram-outboun
 ## 测试
 
 ```bash
-npm test        # = node --test "tests/*.test.mjs"（跑 lib/ 产物，需先 npm run build）
+npm test        # = tsc + node --test "tests/*.test.ts"
 ```
 
-**10 例离线测试全部通过**（`# pass 10 / # fail 0`）：
+**66 例离线测试全部通过**（`# pass 66 / # fail 0`）：
 
 | 文件 | 覆盖 |
 |------|------|
 | `tests/cold-alert.test.mjs` | coldstart 告警送达的纯判定：owner 未绑定（**不记状态**，绑定后仍可补推）/ 告警文件不存在 / mtime 未前进（已推送过去重）/ 已推送 mtime 更新（新告警） / 告警内容解析失败（仍推送，带兜底文案）——**冷路径样本**（「web 起来了但 agent 不在」）逐条覆盖 |
+| `tests/format.test.ts` | Markdown → Telegram HTML 的转义、围栏代码块、链接、引用与分片边界 |
+| `tests/im-length.test.ts` | IM 建议档 100 词 / 硬上限 200 词的边界与中文换算 |
+| `tests/session-target.test.ts` | 目标会话解析与防漂移（钉住 / 分身排除 / 空会话） |
+| `tests/switch.test.ts` | inbound/outbound/ask 三个运行时开关的优先级、部分更新与坏文件回退 |
+| `tests/proxy.test.ts` | 出口优先级（config > env > system > direct）、Windows ProxyServer 解析、非法代理 fail-loud、undici 懒加载客户端 |
 
-**覆盖范围的诚实说明**：当前**只有 coldstart 告警判定**这一层有单测。inbound 轮询、message 注入/steer、outbox 冲刷、分片与 MarkdownV2 降级、文件发送等路径**没有离线单测**，回归靠真实使用观察。这是本仓库已知的测试缺口。
+**覆盖范围的诚实说明**：出口解析、消息格式/分片、长度闸、会话目标、运行时开关和 coldstart 判定已有离线单测。inbound 轮询、message 注入/steer、outbox 冲刷、文件发送的真实网络与宿主接线**没有离线集成测试**，回归靠真实使用观察；本轮另用一次真实 `getMe`（经本地代理）验证了 token 与出口，但不把它冒充成端到端测试。
 
-**是否需要真实外部依赖**：**测试不需要**（不联网、不需 token）。但**功能本身必须有**——真实 `botToken` + 可访问 `api.telegram.org`（走代理时需 `NODE_USE_ENV_PROXY=1`）+ 已绑定的 owner。
+**是否需要真实外部依赖**：**测试不需要**（不联网、不需 token）。但**功能本身必须有**——真实 `botToken` + 可访问 `api.telegram.org`（按上面的出口顺序自动选择代理或直连）+ 已绑定的 owner。
 
 ## 设计要点
 
