@@ -1598,7 +1598,7 @@ export function apply(ctx: Context, config: Config): void {
           proxy: proxyLabel(proxyResolution.url),
           proxySource: proxyResolution.source,
           inboundFailStreak: pollFailCount,
-          lastApiFailure: lastApiFailure || undefined,
+          lastApiFailure,
         }
       },
     }))

@@ -9,7 +9,7 @@
 | 能力名 | dsh-agent-telegram（Telegram 一体化：inbound 注入/回传 + outbound 可靠推送 + telegram_ask 远程提问 + coldstart 告警送达） |
 | 主副本路径 | `self-plugins/dsh-agent-telegram/docs/semantic.md`（本文件） |
 | 实现落点 | `src/index.ts`（单体：轮询 / 目标会话解析 / 回传 / 工具 / outbox / coldstart 告警）、`src/cold-alert.ts`（告警送达判定纯函数）、`src/proxy.ts`（出口解析 + Telegram 专用 HTTP 客户端） |
-| 版本 | 0.3.4（2026-12-17 修复出口代理） |
+| 版本 | 0.3.5（2026-12-17 修复出口代理与状态诊断） |
 | 挂载位置 | `.dsh/profiles/web/cordis.patch.yml` **行 117–121** `insert` 块：行 id `agent-agent-telegram`（:118）、name `dsh-agent-telegram`（:119）、config `pollTimeoutMs: 25000`（:121）。**botToken 不在 patch 里**（凭据走 `.credentials.yaml`，防入 git） |
 | 状态 | **draft** |
 | 测试 | `tests/cold-alert.test.mjs` + `tests/proxy.test.ts` 等 6 个测试文件（65 例） |
